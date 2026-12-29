@@ -1,6 +1,6 @@
 # 从相机到屏幕
 
-Nikon、模拟相机和照片回放都实现了 [CameraDevice](../Sources/AstroFieldKit/CameraDevice.swift)。SwiftUI 通过 [AppModel](../Sources/AstroField/AppModel.swift) 调用这些接口。可用的按钮取决于连接时得到的 `CameraCapability` 集合。Nikon 会尝试写回当前的快门、光圈和 ISO，分别确认机身是否接受这三项设置。
+Nikon、模拟相机和照片回放都实现了 [CameraDevice](../Sources/AstroFieldKit/CameraDevice.swift)。SwiftUI 通过 [AppModel](../Sources/AstroField/AppModel.swift) 调用这些接口。可用的按钮取决于连接时得到的 `CameraCapability` 集合。连接 Nikon 时只读机身属性来判断能力。拍摄前写入参数，任一必需项失败就停止该次拍摄。手动镜头的光圈和焦距只用于会话记录和拖线估算，机身只执行曝光时间、ISO 和文件格式等设置。
 
 ## 一张 LiveView 帧
 
@@ -12,15 +12,15 @@ Nikon、模拟相机和照片回放都实现了 [CameraDevice](../Sources/AstroF
 
 ## 一张序列照片
 
-[SequenceRunner](../Sources/AstroFieldKit/SequenceRunner.swift) 按计划调度曝光，用异步事件报告拍摄进度。变更参数、暂停和停止都在两张照片之间生效。固定开拍间隔来不及时，按计划选择顺延或跳过。
+[SequenceRunner](../Sources/AstroFieldKit/SequenceRunner.swift) 按计划调度曝光，用异步事件报告拍摄进度。暂停普通序列后可以修改下一张的参数，继续前重新校验。已经开始的曝光会完成。分组运行时使用启动时的分组快照。固定开拍间隔来不及时，按计划选择顺延或跳过。
 
-曝光完成后，照片先进入素材列表，分析在后台逐张进行。[ImageLoader](../Sources/AstroFieldKit/ImageLoader.swift) 为测量生成浮点亮度图。NEF 可以由 Core Image 解码，也可以用 LibRaw 以 half-size 和线性 gamma 解码。LibRaw 路径按机身白电平换算亮度，自动曝光也按该尺度设定目标背景。
+曝光完成后，照片先进入素材列表，分析在后台逐张进行。[ImageLoader](../Sources/AstroFieldKit/ImageLoader.swift) 为测量生成浮点亮度图。NEF 可以由 Core Image 解码，也可以用 LibRaw 以 half-size 和线性 gamma 解码。LibRaw 的线性输出使用 0 至 65535 的统一量程，机身原始白电平单独保存。原图检查使用全尺寸解码。
 
 [DarkLibrary](../Sources/AstroFieldKit/DarkLibrary.swift) 从相同来源、相同 ISO 的主暗场中选择曝光时间相差不超过 10% 的候选，优先匹配图像尺寸。减暗后的亮度供预览、星点测量和叠加使用。主暗场以 Float32 像素保存在 `.darkbin` 文件中，JSON 索引记录各组拍摄参数。
 
-[SessionStore](../Sources/AstroFieldKit/SessionExporter.swift) 为每帧写入 JSON，实拍 NEF 保留原路径，模拟帧存为 16 位 TIFF。保存任务先取得所需的亮度数据，旧帧随后可以从内存释放。质量规则在测量完成后评估，达到计划条件时可暂停序列。
+[SessionStore](../Sources/AstroFieldKit/SessionExporter.swift) 为每帧写入 JSON，实拍 NEF 保留原路径，模拟帧存为 16 位 TIFF。[会话队列](../Sources/AstroField/AppModel+Session.swift) 将写入、分析和报告绑定到拍摄时的会话。导出等待已入队的帧完成分析。模拟 TIFF 写入成功后才释放旧缓存。[照片检查](../Sources/AstroField/AppModel+Inspection.swift) 同时校验帧 ID、区域和请求序号。质量规则在测量完成后评估，达到计划条件时可暂停序列。
 
-[SessionStacker](../Sources/AstroFieldKit/SessionStacker.swift) 用第一张亮场作参考，按星点的平移量对齐后续帧并取平均。星点太少或偏移过大的帧会记入拒绝计数。固定机位的星轨预览走单独的 [StarTrailStacker](../Sources/AstroFieldKit/StarTrailStacker.swift)。
+[SessionStacker](../Sources/AstroFieldKit/SessionStacker.swift) 用第一张至少有三颗可用星的亮场作参考，至少接纳两张才能导出。覆盖率计算所有接纳帧的共同区域，按星点的平移量对齐后续帧并取平均。星点太少或偏移过大的帧会记入拒绝计数。固定机位的星轨预览走单独的 [StarTrailStacker](../Sources/AstroFieldKit/StarTrailStacker.swift)。
 
 ## USB 会话关闭时
 

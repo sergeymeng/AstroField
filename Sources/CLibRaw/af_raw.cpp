@@ -31,6 +31,14 @@ int af_raw_decode_luma(const char *path,
                        int *width, int *height,
                        int *black, int *white,
                        char **error) {
+    return af_raw_decode_luma_sized(path, 1, out, width, height, black, white, error);
+}
+
+int af_raw_decode_luma_sized(const char *path, int half_size,
+                             unsigned short **out,
+                             int *width, int *height,
+                             int *black, int *white,
+                             char **error) {
     if (out) *out = nullptr;
     if (error) *error = nullptr;
     libraw_data_t *raw = libraw_init(0);
@@ -41,7 +49,7 @@ int af_raw_decode_luma(const char *path,
     int ret = libraw_open_file(raw, path);
     if (ret != LIBRAW_SUCCESS) return fail(raw, ret, "open", error);
 
-    raw->params.half_size = 1;
+    raw->params.half_size = half_size != 0;
     raw->params.output_bps = 16;
     raw->params.no_auto_bright = 1;
     raw->params.gamm[0] = 1.0;

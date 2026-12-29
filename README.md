@@ -10,7 +10,7 @@
 
 ## 在 Mac 上运行
 
-需要 macOS 14 或更新版本。[下载 AstroField 0.1.0（Intel 和 Apple 芯片）](https://github.com/sergeymeng/AstroField/releases/download/v0.1.0/AstroField-0.1.0-macOS-universal.zip)，解压后将 AstroField 拖到「应用程序」。
+需要 macOS 14 或更新版本。[下载此前发布的 AstroField 0.1.0（Intel 和 Apple 芯片）](https://github.com/sergeymeng/AstroField/releases/download/v0.1.0/AstroField-0.1.0-macOS-universal.zip)，解压后将 AstroField 拖到「应用程序」。
 
 窗口右上角的地球图标可以切换「简体中文」「English」或「跟随系统」。选择即时生效，下次启动会沿用。
 
@@ -23,6 +23,13 @@ swift run AstroField
 ```
 
 启动后就能在模拟星空里试拍。接真机时，将相机的 USB 模式设为 MTP/PTP，在窗口顶部的来源菜单选择 **Nikon USB**。要从 Finder 启动，可运行 `./scripts/build_app.sh`，然后打开 `dist/AstroField.app`。
+
+## 使用手动镜头（0.1.1）
+
+1. 在右侧 **AUTO** 面板或底部 **IRIS** 中勾选「手动镜头」。连接 Nikon 时读不到有效的电子光圈，应用会自动勾选。带芯片的转接环可能仍会报告光圈，请检查开关。
+2. 在镜头上调好光圈，填入实际光圈和焦距，例如 f/2.8 和 14 mm。留空也能试拍或按计划拍摄。星空 Auto 需要两个值来估算拖线时限，只会调整 ISO 和快门。
+3. 居中一颗亮星，在 **FOCUS** 点「放大取景 4×」，慢慢转动对焦环，寻找星点最小、FWHM 较低的位置。无读数时可开启「找星模式」，退出后试拍并检查原图。拍摄中可以先暂停，等当前帧完成后重新手动对焦。
+4. 会话 JSON 和 CSV 保存填写的镜头参数，原片 EXIF 保持原样。手动模式会跳过电子光圈、镜头驱动、自动重对焦、焦点包围和分组对焦偏移。可用「保存预设」为每支手动镜头保存一组参数，换镜头时载入对应预设。更换为电子镜头后重新连接，取消勾选并核对光圈和焦距。
 
 ## 取景器里只有噪点时
 

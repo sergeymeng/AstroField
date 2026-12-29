@@ -36,6 +36,34 @@ final class AutoExposureTests: XCTestCase {
             13.82, accuracy: 0.1)
     }
 
+    private static func wellExposed(_ settings: ExposureSettings) -> AutoExposureSample {
+        AutoExposureSample(settings: settings,
+                           metrics: FrameMetrics(starCount: 40, background: 8_000, noise: 50,
+                                                 medianFWHM: 3, medianEccentricity: 0.15,
+                                                 saturatedFraction: 0))
+    }
+
+    func testFirstTrialEXIFShortensExposureBeforeRecommendation() async {
+        let result = await AutoExposureRunner().run(
+            initial: ExposureSettings(aperture: 2.8), focalLengthMM: nil,
+            updatedFocalLength: { 200 }, probe: { Self.wellExposed($0) })
+        XCTAssertTrue(result.status.isRecommended, result.status.displayText)
+        XCTAssertEqual(result.samples.map { $0.settings.exposureSeconds }, [6, 1])
+        XCTAssertEqual(result.settings.focalLengthMM, 200)
+    }
+
+    func testManualLensSettingsSurviveAutomaticExposure() async {
+        let result = await AutoExposureRunner().run(
+            initial: ExposureSettings(aperture: 2.8, usesManualLens: true, focalLengthMM: 200),
+            focalLengthMM: nil, updatedFocalLength: { 35 }, probe: { Self.wellExposed($0) })
+        XCTAssertEqual(result.samples.count, 1)
+        XCTAssertTrue(result.settings.usesManualLens)
+        XCTAssertEqual(result.settings.aperture, 2.8)
+        XCTAssertNil(result.settings.commandedAperture)
+        XCTAssertEqual(result.settings.focalLengthMM, 200)
+        XCTAssertEqual(result.settings.exposureSeconds, 1)
+    }
+
     func testDarkSceneRaisesISOToTargetBackground() async throws {
         var scene = SimulatorScene()
         scene.width = 600

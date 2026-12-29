@@ -576,3 +576,17 @@
 "，焦点包围 %+d 步" = ", focus bracket %+d steps";
 "，解码失败 %@" = ", decode failures: %@";
 "；" = "; ";
+"取景放大倍率" = "Live view magnification";
+"在镜头上调整光圈和焦点。软件只记录镜头参数。" = "Set aperture and focus on the lens. These values are for recording only.";
+"将亮星移到画面中央，放大取景，缓慢转动对焦环。星点最小时试拍确认。" = "Center a bright star and zoom in. Turn the focus ring slowly. Take a test shot when the star looks smallest.";
+"手动镜头" = "Manual lens";
+"拍摄计划无效，请检查参数" = "Check the capture plan before resuming.";
+"放大取景 4×" = "Zoom live view to 4×";
+"星点越小，FWHM 越低。请在相同放大倍率下比较。" = "Smaller stars have lower FWHM. Compare at the same zoom level.";
+"星空 Auto 需要光圈和焦距。留空仍可试拍或开始序列。" = "Sky Auto needs both values. You can still take a test shot or start a sequence.";
+"未读到电子光圈，已启用手动镜头" = "No electronic aperture detected. Manual lens mode is on.";
+"机身拒绝了 %@ 秒定时曝光，请检查扩展快门设置。%@" = "Camera rejected a %@ s exposure. Check extended shutter speeds. %@";
+"留空读 EXIF" = "Blank uses EXIF";
+"请先成功应用拍摄参数" = "Apply the exposure settings before capturing.";
+"镜头到达限位或无法完成指定步数" = "Lens reached its limit or could not complete the requested steps.";
+"焦点复位失败，请检查镜头。%@" = "Could not restore focus. Check the lens. %@";

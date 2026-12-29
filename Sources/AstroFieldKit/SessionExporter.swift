@@ -199,7 +199,7 @@ public struct FrameReadResult: Equatable, Sendable {
 /// JSON 顶层包含 `generatedAt`、`session`、`summary`、`frames`。
 public enum SessionReport {
     /// CSV 表头（英文，逗号分隔）。
-    public static let csvHeader = "sequence,timestamp,role,source,file,iso,exposure_s,aperture,width,height,stars,fwhm,eccentricity,background,noise,saturated_fraction,verdict,group,dark,note"
+    public static let csvHeader = "sequence,timestamp,role,source,file,iso,exposure_s,aperture,width,height,stars,fwhm,eccentricity,background,noise,saturated_fraction,verdict,group,dark,note,manual_lens,focal_length_mm"
 
     /// 统计各判定状态的帧数。
     public static func summary(frames: [FrameSidecar]) -> SessionSummary {
@@ -242,6 +242,8 @@ public enum SessionReport {
             columns.append(frame.qualityGroup ?? "")
             columns.append(frame.darkApplied ? "1" : "0")
             columns.append(frame.note ?? "")
+            columns.append(frame.settings.usesManualLens ? "1" : "0")
+            columns.append(frame.settings.focalLengthMM.map { decimal($0, digits: 2) } ?? "")
             lines.append(columns.map(escape).joined(separator: ","))
         }
         return lines.joined(separator: "\n") + "\n"
@@ -310,6 +312,15 @@ public final class SessionStore: @unchecked Sendable {
     private let lock = NSLock()
     private let rootURL: URL
     private var activeSession: SessionInfo?
+    // Jobs already in flight retain their original destination after a run ends.
+    // An explicit destination must have been created by this store.
+    private var destinations: [UUID: URL] = [:]
+
+    private func destinationLocked(_ requested: SessionInfo?) throws -> SessionInfo {
+        guard let session = requested ?? activeSession else { throw SessionStoreError.noActiveSession }
+        guard destinations[session.id] == session.directory else { throw SessionStoreError.sessionMismatch }
+        return session
+    }
 
     /// 默认根目录：`ASTROFIELD_SESSION_ROOT` 环境变量优先，否则与 Nikon 下载目录一致
     /// （`~/Pictures/AstroField`）。
@@ -353,6 +364,7 @@ public final class SessionStore: @unchecked Sendable {
         let directory = try makeUniqueDirectory(base: base)
         let info = SessionInfo(name: directory.lastPathComponent,
                                directory: directory, startedAt: startedAt)
+        destinations[info.id] = info.directory
         activeSession = info
         return info
     }
@@ -367,11 +379,12 @@ public final class SessionStore: @unchecked Sendable {
     /// `width`/`height`；sidecar 写入失败时会尽力删除已写的 TIFF 并抛错。
     @discardableResult
     public func writeTIFFFrame(_ image: LumaImage,
-                               sidecar: FrameSidecar) throws -> FrameSidecar {
+                               sidecar: FrameSidecar,
+                               in destination: SessionInfo? = nil) throws -> FrameSidecar {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeSession else { throw SessionStoreError.noActiveSession }
+        let session = try destinationLocked(destination)
+        guard sidecar.sessionID == session.id else { throw SessionStoreError.sessionMismatch }
         var record = sidecar
-        record.sessionID = session.id
         record.width = image.width
         record.height = image.height
         let fileName = Self.frameFileName(for: record)
@@ -392,18 +405,20 @@ public final class SessionStore: @unchecked Sendable {
     }
 
     /// 覆盖更新 sidecar（按 `frameID` 定位），用于分析完成后回填 metrics/verdict。
-    public func writeSidecar(_ sidecar: FrameSidecar) throws {
+    public func writeSidecar(_ sidecar: FrameSidecar,
+                             in destination: SessionInfo? = nil) throws {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeSession else { throw SessionStoreError.noActiveSession }
+        let session = try destinationLocked(destination)
         try writeSidecarLocked(sidecar, session: session)
     }
 
     /// 在当前会话目录导出叠加/星轨成片：16-bit TIFF 与 8-bit PNG。
     @discardableResult
     public func exportStack(_ image: LumaImage,
-                            name: String = "stack") throws -> (tiff: URL, png: URL) {
+                            name: String = "stack",
+                            in destination: SessionInfo? = nil) throws -> (tiff: URL, png: URL) {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeSession else { throw SessionStoreError.noActiveSession }
+        let session = try destinationLocked(destination)
         let base = Self.filenameSafe(name, fallback: "stack")
         let tiffURL = session.directory.appendingPathComponent(base + ".tif")
         let pngURL = session.directory.appendingPathComponent(base + ".png")
@@ -422,10 +437,11 @@ public final class SessionStore: @unchecked Sendable {
 
     /// 从磁盘读回当前会话的 sidecar，写 `report.csv` 与 `report.json`。
     @discardableResult
-    public func writeReport(generatedAt: Date = Date()) throws -> (csv: URL, json: URL) {
+    public func writeReport(generatedAt: Date = Date(),
+                            in destination: SessionInfo? = nil) throws -> (csv: URL, json: URL) {
         lock.lock(); defer { lock.unlock() }
-        guard let session = activeSession else { throw SessionStoreError.noActiveSession }
-        let frames = readFramesLocked(in: session.directory).frames
+        let session = try destinationLocked(destination)
+        let frames = readFramesLocked(in: session.directory).frames.filter { $0.sessionID == session.id }
         let csvURL = session.directory.appendingPathComponent("report.csv")
         let jsonURL = session.directory.appendingPathComponent("report.json")
         let csvText = SessionReport.csv(frames: frames)

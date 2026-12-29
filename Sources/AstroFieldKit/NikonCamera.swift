@@ -5,40 +5,40 @@ import AFSpikeCore
 /// Serial engine that owns ICCCamera on its own run-loop thread. All camera calls
 /// are funneled through this queue, matching ImageCaptureCore's run-loop delivery.
 final class ICCEngine: @unchecked Sendable {
-    private let camera = ICCCamera()
+    private let camera: ICCCamera
     private let condition = NSCondition()
     private var queue: [() -> Void] = []
     private var thread: Thread?
-    private var ready = false
     private var stopped = false
+    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(camera: ICCCamera = ICCCamera()) {
+        self.camera = camera
+    }
 
     var log: ((String) -> Void)? {
         didSet { camera.log = log }
     }
 
     func start() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            condition.lock()
-            if thread != nil {
-                condition.unlock()
-                continuation.resume()
-                return
-            }
-            ready = false
+        let waitingForStop = condition.withLock {
+            if thread != nil { return stopped }
             stopped = false
             let worker = Thread { [weak self] in self?.run() }
             worker.name = "AstroField.ICCEngine"
             worker.qualityOfService = .userInitiated
             thread = worker
             worker.start()
-            while !ready { condition.wait() }
-            condition.unlock()
-            continuation.resume()
+            return false
+        }
+        if waitingForStop {
+            await stop()
+            await start()
         }
     }
 
     func stop() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        await withCheckedContinuation { continuation in
             condition.lock()
             guard thread != nil else {
                 condition.unlock()
@@ -46,25 +46,16 @@ final class ICCEngine: @unchecked Sendable {
                 return
             }
             stopped = true
+            stopWaiters.append(continuation)
             condition.broadcast()
             condition.unlock()
-            DispatchQueue.global().async {
-                while true {
-                    self.condition.lock()
-                    let done = self.thread == nil
-                    self.condition.unlock()
-                    if done { break }
-                    usleep(10_000)
-                }
-                continuation.resume()
-            }
         }
     }
 
     func perform<T>(_ body: @escaping (ICCCamera) throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
             condition.lock()
-            guard thread != nil else {
+            guard thread != nil, !stopped else {
                 condition.unlock()
                 continuation.resume(throwing: CameraError.disconnected)
                 return
@@ -83,27 +74,28 @@ final class ICCEngine: @unchecked Sendable {
     }
 
     private func run() {
-        condition.lock()
-        ready = true
-        condition.broadcast()
-        condition.unlock()
-
         while true {
             condition.lock()
-            while queue.isEmpty && !stopped { condition.wait() }
-            if queue.isEmpty && stopped {
-                condition.unlock()
-                break
+            if queue.isEmpty && !stopped {
+                _ = condition.wait(until: Date().addingTimeInterval(0.1))
             }
-            let work = queue.removeFirst()
+            if queue.isEmpty && stopped {
+                thread = nil
+                let waiters = stopWaiters
+                stopWaiters.removeAll()
+                condition.unlock()
+                waiters.forEach { $0.resume() }
+                return
+            }
+            let work = queue.isEmpty ? nil : queue.removeFirst()
             condition.unlock()
-            work()
+            autoreleasepool {
+                if let work { work() }
+                // Keep removal and close notifications flowing during the
+                // interval between shots, even when preview is suppressed.
+                else { camera.pump(0.005) }
+            }
         }
-
-        condition.lock()
-        thread = nil
-        condition.broadcast()
-        condition.unlock()
     }
 }
 
@@ -121,15 +113,19 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
 
     private let lock = NSLock()
     private var statusStorage: CameraStatus
-    public var status: CameraStatus {
-        lock.lock(); defer { lock.unlock() }
-        return statusStorage
+    public var status: CameraStatus { lock.withLock { statusStorage } }
+    private var statusHandler: ((CameraStatus) -> Void)?
+    public var onStatusChange: ((CameraStatus) -> Void)? {
+        get { lock.withLock { statusHandler } }
+        set { lock.withLock { statusHandler = newValue } }
     }
-    public var onStatusChange: ((CameraStatus) -> Void)?
 
-    private let engine = ICCEngine()
-    private var liveViewOn = false
-    private var settings = ExposureSettings()
+    private let engine: ICCEngine
+    // The ICC driver owns the actual LiveView state. Keep only the caller's
+    // intent here so a still capture does not permanently disable previews.
+    private var liveViewRequested = false
+    private var appliedSettings: ExposureSettings?
+    private var manualLens = false
     private var outputDirectory: URL
     private var lastLog: String?
     private var liveStretch = LiveViewStretchSettings.default
@@ -142,20 +138,37 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
 
     /// Called on the ICC engine thread when the camera closes the PTP session
     /// or disappears from USB. The UI must hop to its own actor.
-    public var onSessionLost: ((String) -> Void)?
+    private var lossHandler: ((String) -> Void)?
+    public var onSessionLost: ((String) -> Void)? {
+        get { lock.withLock { lossHandler } }
+        set { lock.withLock { lossHandler = newValue } }
+    }
     /// Called after `reconnect()` successfully rebuilt the session.
-    public var onSessionRestored: (() -> Void)?
+    private var restoredHandler: (() -> Void)?
+    public var onSessionRestored: (() -> Void)? {
+        get { lock.withLock { restoredHandler } }
+        set { lock.withLock { restoredHandler = newValue } }
+    }
     /// Filtered ICC log lines useful for diagnosing session loss.
-    public var onDiagnostic: ((String) -> Void)?
+    private var diagnosticHandler: ((String) -> Void)?
+    public var onDiagnostic: ((String) -> Void)? {
+        get { lock.withLock { diagnosticHandler } }
+        set { lock.withLock { diagnosticHandler = newValue } }
+    }
 
-    public init(outputDirectory: URL? = nil) {
+    public convenience init(outputDirectory: URL? = nil) {
+        self.init(outputDirectory: outputDirectory, engine: ICCEngine())
+    }
+
+    init(outputDirectory: URL? = nil, engine: ICCEngine) {
+        self.engine = engine
         self.outputDirectory = outputDirectory ?? NikonCamera.defaultOutputDirectory()
         self.statusStorage = CameraStatus(state: .disconnected, model: "Nikon",
                                           capabilities: [],
                                           notes: [L10n.text("尚未连接")])
         engine.log = { [weak self] line in
             guard let self else { return }
-            self.lastLog = line
+            self.lock.withLock { self.lastLog = line }
             let lower = line.lowercased()
             if lower.contains("session") || lower.contains("removed")
                 || lower.contains("error") || lower.contains("failed") {
@@ -193,11 +206,18 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
     }
 
     public func setOutputDirectory(_ url: URL) {
-        lock.lock(); outputDirectory = url; lock.unlock()
+        lock.withLock { outputDirectory = url }
     }
 
     public func setLiveStretch(_ settings: LiveViewStretchSettings) {
-        lock.lock(); liveStretch = settings; lock.unlock()
+        lock.withLock { liveStretch = settings }
+    }
+
+    public func setManualLens(_ enabled: Bool) {
+        lock.withLock {
+            if appliedSettings?.usesManualLens != enabled { appliedSettings = nil }
+            manualLens = enabled
+        }
     }
 
     // MARK: - Lifecycle
@@ -208,12 +228,12 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
                                capabilities: [], notes: [L10n.text("正在打开 ICC 会话")]))
         await engine.start()
         do {
-            let status = try await openSession(probeCapabilities: true, timeout: 15)
+            let status = try await openSession(timeout: 15)
             guard isCurrent(gen) else { throw CameraError.disconnected }
             finishSessionOpen(status)
         } catch {
             setStatus(CameraStatus(state: .error(Self.connectionMessage(for: error)), model: "Nikon",
-                                   capabilities: [], notes: [L10n.text("连接失败：%@", lastLog ?? "")]))
+                                   capabilities: [], notes: [L10n.text("连接失败：%@", logTail ?? "")]))
             await closeICCSession()
             await engine.stop()
             throw error
@@ -221,30 +241,25 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
     }
 
     /// Rebuild the ICC browser and session after the camera closed it.
-    /// Capability probing is skipped: the previous status is reused so a
-    /// reconnect normally completes in a few seconds.
+    /// Re-read the lens and camera properties in case they changed offline.
     public func reconnect() async throws {
-        lock.lock()
-        guard !reconnecting else {
-            lock.unlock()
-            throw CameraError.busy(L10n.text("正在重连"))
+        let gen = try lock.withLock {
+            guard !reconnecting else { throw CameraError.busy(L10n.text("正在重连")) }
+            reconnecting = true
+            generation &+= 1
+            suppressSessionLoss = true
+            liveViewRequested = false
+            appliedSettings = nil
+            return generation
         }
-        reconnecting = true
-        generation &+= 1
-        let gen = generation
-        suppressSessionLoss = true
-        liveViewOn = false
-        lock.unlock()
-        defer {
-            lock.lock(); reconnecting = false; lock.unlock()
-        }
+        defer { lock.withLock { reconnecting = false } }
 
         await closeICCSession()
         await engine.stop()
         guard isCurrent(gen) else { throw CameraError.disconnected }
         await engine.start()
         do {
-            let status = try await openSession(probeCapabilities: false, timeout: 6)
+            let status = try await openSession(timeout: 6)
             guard isCurrent(gen) else { throw CameraError.disconnected }
             finishSessionOpen(status)
             onSessionRestored?()
@@ -259,20 +274,16 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
     }
 
     public func disconnect() async {
-        lock.lock()
-        generation &+= 1
-        suppressSessionLoss = true
-        sessionLossNotified = true
-        let wasLive = liveViewOn
-        lock.unlock()
-        if wasLive {
-            _ = try? await engine.perform { camera in
-                try camera.endLiveView()
-            }
+        lock.withLock {
+            generation &+= 1
+            suppressSessionLoss = true
+            sessionLossNotified = true
+            liveViewRequested = false
+            appliedSettings = nil
         }
+        // ICCCamera.close() also ends LiveView if necessary.
         await closeICCSession()
         await engine.stop()
-        lock.lock(); liveViewOn = false; lock.unlock()
         setStatus(CameraStatus(state: .disconnected, model: "Nikon",
                                capabilities: [], notes: [L10n.text("已断开")]))
     }
@@ -282,21 +293,53 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
     public func apply(_ settings: ExposureSettings) async throws {
         guard status.state.isConnected else { throw CameraError.disconnected }
         do {
-            try await engine.perform { camera in
-                try camera.setCameraMode(remote: true)
-                // A-mode dials reject ExposureTime with 0x200F; remote writes
-                // only become authoritative in Manual exposure program.
-                try camera.setManualMode()
-                try camera.setExposureTime(seconds: settings.exposureSeconds)
-                try camera.setUInt16(PTPProperty.exposureIndex,
-                                     UInt16(clamping: settings.iso))
-                if let aperture = settings.aperture {
-                    try camera.setUInt16(PTPProperty.fNumber,
-                                         UInt16(clamping: Int((aperture * 100).rounded())))
+            try await engine.perform { [self] camera in
+                let (supportsAperture, manual) = lock.withLock {
+                    // Do not allow a partially applied plan to use cached metadata.
+                    appliedSettings = nil
+                    return (statusStorage.capabilities.contains(.apertureControl),
+                            manualLens || settings.usesManualLens)
                 }
-                try camera.setCompression(settings.compression == .raw ? .raw : .jpegFine)
+                guard let iso = UInt16(exactly: settings.iso), iso > 0 else {
+                    throw ICCError.invalidResponse("ISO \(settings.iso) out of range")
+                }
+                var effective = settings
+                if manual { effective.usesManualLens = true }
+                else if !supportsAperture { effective.aperture = nil }
+                do {
+                    try camera.setCameraMode(remote: true)
+                    try camera.setManualMode()
+                    do {
+                        try camera.setExposureTime(seconds: settings.exposureSeconds)
+                    } catch ICCError.ptp(let opcode, let code) where settings.exposureSeconds > 30 {
+                        let detail = Self.connectionMessage(for: ICCError.ptp(opcode: opcode, code: code))
+                        throw CameraError.unsupported(L10n.text(
+                            "机身拒绝了 %@ 秒定时曝光，请检查扩展快门设置。%@",
+                            settings.exposureSeconds, detail))
+                    }
+                    try camera.setUInt16(PTPProperty.exposureIndex, iso)
+                    if let aperture = effective.commandedAperture {
+                        guard let units = UInt16(exactly: (aperture * 100).rounded()), units > 0 else {
+                            throw ICCError.invalidResponse("aperture \(aperture) out of range")
+                        }
+                        try camera.setUInt16(PTPProperty.fNumber, units)
+                    }
+                    try camera.setCompression(settings.compression == .raw ? .raw : .jpegFine)
+                } catch {
+                    // Read back the body for diagnostics, never as permission
+                    // to release the shutter after a partial write.
+                    if case ICCError.transport = error {
+                        noteSessionLost(String(describing: error))
+                    } else if camera.isSessionOpen {
+                        let actual = camera.snapshot()
+                        onDiagnostic?("PTP settings after error: \(actual)")
+                    }
+                    throw error
+                }
+                lock.withLock { appliedSettings = effective }
             }
-            lock.lock(); self.settings = settings; lock.unlock()
+        } catch let error as CameraError {
+            throw error
         } catch {
             throw CameraError.unsupported(L10n.text("设置参数失败：%@", error))
         }
@@ -306,31 +349,31 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
 
     public func capture(sequence: Int) async throws -> ImageRecord {
         guard status.state.isConnected else { throw CameraError.disconnected }
-        lock.lock()
-        let settings = self.settings
-        let directory = outputDirectory
-        lock.unlock()
         do {
-            let result = try await engine.perform { camera -> (URL, Int, Int) in
+            return try await engine.perform { [self] camera in
+                let (applied, directory) = lock.withLock { (appliedSettings, outputDirectory) }
+                guard let settings = applied else {
+                    throw CameraError.captureFailed(L10n.text("请先成功应用拍摄参数"))
+                }
                 let capture = try camera.capture(to: directory,
                                                  compression: settings.compression == .raw ? .raw : .jpegFine,
                                                  exposure: settings.exposureSeconds,
                                                  remoteMode: true,
                                                  timeout: 300)
                 let dims = ImageLoader.dimensions(url: capture.url) ?? (0, 0)
-                return (capture.url, dims.0, dims.1)
+                return ImageRecord(sequence: sequence,
+                                   source: .nikon,
+                                   fileURL: capture.url,
+                                   settings: settings,
+                                   width: dims.0,
+                                   height: dims.1,
+                                   isRaw: settings.compression == .raw,
+                                   note: L10n.text("Nikon USB，%@", capture.url.lastPathComponent))
             }
-            return ImageRecord(sequence: sequence,
-                               source: .nikon,
-                               fileURL: result.0,
-                               settings: settings,
-                               width: result.1,
-                               height: result.2,
-                               isRaw: settings.compression == .raw,
-                               metrics: nil,
-                               preview: nil,
-                               note: L10n.text("Nikon USB，%@", result.0.lastPathComponent))
+        } catch let error as CameraError {
+            throw error
         } catch {
+            if case ICCError.transport = error { noteSessionLost(String(describing: error)) }
             throw CameraError.captureFailed(String(describing: error))
         }
     }
@@ -339,24 +382,27 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
 
     public func startLiveView() async throws {
         guard status.state.isConnected else { throw CameraError.disconnected }
-        try await engine.perform { camera in
+        try await engine.perform { [self] camera in
             try camera.startLiveView()
+            lock.withLock { liveViewRequested = true }
         }
-        liveViewOn = true
     }
 
     public func stopLiveView() async {
-        guard liveViewOn else { return }
-        _ = try? await engine.perform { camera in
-            try camera.endLiveView()
+        _ = try? await engine.perform { [self] camera in
+            lock.withLock { liveViewRequested = false }
+            if camera.isLiveViewActive { try camera.endLiveView() }
         }
-        liveViewOn = false
     }
 
     public func livePreview() async throws -> LivePreview? {
-        guard liveViewOn else { return nil }
-        lock.lock(); let stretch = liveStretch; lock.unlock()
-        return try await engine.perform { camera -> LivePreview? in
+        guard lock.withLock({ liveViewRequested }) else { return nil }
+        return try await engine.perform { [self] camera -> LivePreview? in
+            let (requested, stretch) = lock.withLock { (liveViewRequested, liveStretch) }
+            guard requested else { return nil }
+            // Idempotent. Still capture ends the hardware stream even when it
+            // fails before download, so check it immediately before each read.
+            try camera.startLiveView()
             let frame = try camera.fetchLiveViewFrame(timeout: 5)
             // Keep the decoded camera JPEG as the measurement frame. The
             // stretched copy is display-only and never reaches focus/analysis.
@@ -382,16 +428,22 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
 
     public func focusDrive(direction: FocusDirection, steps: Int) async throws {
         guard status.state.isConnected else { throw CameraError.disconnected }
-        guard status.capabilities.contains(.manualFocusDrive) else {
-            throw CameraError.unsupported(L10n.text("MFDrive（镜头能力未确认）"))
-        }
-        try await engine.perform { camera in
+        try await engine.perform { [self] camera in
+            let allowed = lock.withLock {
+                statusStorage.capabilities.contains(.manualFocusDrive)
+                    && !manualLens && appliedSettings?.usesManualLens != true
+            }
+            guard allowed, let count = UInt32(exactly: steps), count > 0 else {
+                throw CameraError.unsupported(L10n.text("MFDrive（镜头能力未确认）"))
+            }
             let wasLive = camera.isLiveViewActive
             if !wasLive { try camera.startLiveView() }
-            _ = try camera.mfDrive(direction: UInt32(direction.rawValue),
-                                   steps: UInt32(max(0, steps)),
-                                   timeout: 90)
-            if !wasLive { try? camera.endLiveView() }
+            defer { if !wasLive { try? camera.endLiveView() } }
+            let outcome = try camera.mfDrive(direction: UInt32(direction.rawValue),
+                                             steps: count, timeout: 90)
+            guard outcome == .completed else {
+                throw CameraError.unsupported(L10n.text("镜头到达限位或无法完成指定步数"))
+            }
         }
     }
 
@@ -428,10 +480,14 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
         guard status.state.isConnected else { throw CameraError.disconnected }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AstroField-Finder", isDirectory: true)
-        let url = try await engine.perform { camera -> URL in
+        let url = try await engine.perform { [self] camera -> URL in
+            lock.withLock { appliedSettings = nil }
+            guard let index = UInt16(exactly: iso), index > 0 else {
+                throw ICCError.invalidResponse("ISO \(iso) out of range")
+            }
             try camera.setCameraMode(remote: true)
             try camera.setManualMode()
-            try camera.setUInt16(PTPProperty.exposureIndex, UInt16(clamping: iso))
+            try camera.setUInt16(PTPProperty.exposureIndex, index)
             let capture = try camera.capture(to: directory,
                                              compression: .jpegFine,
                                              exposure: exposureSeconds,
@@ -439,12 +495,7 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
                                              timeout: 120)
             return capture.url
         }
-        // The capture flow ends LiveView; keep the adapter's flag in sync even
-        // if a later step throws.
-        defer {
-            lock.lock(); liveViewOn = false; lock.unlock()
-            try? FileManager.default.removeItem(at: url)
-        }
+        defer { try? FileManager.default.removeItem(at: url) }
         guard let image = ImageLoader.preview(url: url, maxWidth: 2200),
               let luma = ImageLoader.luma(url: url, maxWidth: 2200) else {
             throw CameraError.io(L10n.text("无法读取找星试拍的 JPEG"))
@@ -461,7 +512,8 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
             return
         }
         sessionLossNotified = true
-        liveViewOn = false
+        liveViewRequested = false
+        appliedSettings = nil
         let current = statusStorage
         lock.unlock()
 
@@ -496,7 +548,8 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
 
     func finishSessionOpen(_ status: CameraStatus) {
         lock.lock()
-        liveViewOn = false
+        liveViewRequested = false
+        appliedSettings = nil
         suppressSessionLoss = false
         sessionLossNotified = false
         lock.unlock()
@@ -506,13 +559,12 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
     private func closeICCSession() async {
         _ = try? await engine.perform { camera in
             camera.close()
-            // Let ImageCaptureCore deliver the close callback before the
-            // browser is torn down and restarted.
+            // Drain any pending ImageCaptureCore events before the worker exits.
             camera.pump(0.3)
         }
     }
 
-    private func openSession(probeCapabilities: Bool, timeout: TimeInterval) async throws -> CameraStatus {
+    private func openSession(timeout: TimeInterval) async throws -> CameraStatus {
         try await engine.perform { [weak self] camera -> CameraStatus in
             camera.delegate = self
             try camera.connect(timeout: timeout)
@@ -523,66 +575,38 @@ public final class NikonCamera: CameraDevice, @unchecked Sendable {
             } catch {
                 notes.append(L10n.text("remote mode 切换失败"))
             }
-            // A body that closes the session during setup must not be reported
-            // as connected.
-            guard camera.isSessionOpen else { throw ICCError.notConnected }
-            guard let self else { throw CameraError.disconnected }
-
-            if !probeCapabilities {
-                let previous = self.status
-                notes.append(L10n.text("ICC 会话已恢复"))
-                return CameraStatus(state: .connected,
-                                    model: camera.deviceName ?? previous.model,
-                                    firmware: previous.firmware,
-                                    lens: previous.lens,
-                                    batteryPercent: previous.batteryPercent,
-                                    capabilities: previous.capabilities,
-                                    notes: notes)
-            }
-
-            var caps: Set<CameraCapability> = [.liveView, .stillCapture, .bulbCapture, .rawOutput]
             let snapshot = camera.snapshot()
-            if snapshot.batteryLevel != nil {
-                caps.insert(.batteryStatus)
-            }
-            if let compression = snapshot.compression,
-               (try? camera.setCompression(CompressionSetting(rawValue: compression) ?? .raw)) != nil {
-                caps.insert(.rawOutput)
-            }
-            if let iso = snapshot.exposureIndex,
-               (try? camera.setUInt16(PTPProperty.exposureIndex, iso)) != nil {
-                caps.insert(.isoControl)
-            }
-            if let aperture = snapshot.fNumber, aperture > 0,
-               (try? camera.setUInt16(PTPProperty.fNumber, aperture)) != nil {
-                caps.insert(.apertureControl)
-                caps.insert(.manualFocusDrive)
+            guard camera.isSessionOpen else { throw ICCError.notConnected }
+            let caps = Self.capabilities(for: snapshot)
+            if caps.contains(.manualFocusDrive) {
                 notes.append(L10n.text("MFDrive 未自动探测（避免移动镜头）；Z7 II 100 步已实测"))
             }
-            if let time = snapshot.exposureTime,
-               let seconds = PTP.exposureSeconds(units: time),
-               (try? camera.setExposureTime(seconds: seconds)) != nil {
-                caps.insert(.shutterControl)
-            }
-            // MonitorOff works only in PC camera mode; do not probe it here.
-            caps.insert(.monitorControl)
             notes.append(L10n.text("关屏需切回 PC mode 设置"))
-
             return CameraStatus(state: .connected,
                                 model: camera.deviceName ?? "Nikon",
-                                firmware: nil,
-                                lens: nil,
                                 batteryPercent: snapshot.batteryLevel,
                                 capabilities: caps,
                                 notes: notes)
         }
     }
 
+    /// Discovery must never change aperture, file format or exposure, or
+    /// move the lens. Actual writes are validated at the user's request.
+    static func capabilities(for snapshot: ICCSnapshot) -> Set<CameraCapability> {
+        var caps: Set<CameraCapability> = [.liveView, .stillCapture, .bulbCapture, .monitorControl]
+        if snapshot.batteryLevel != nil { caps.insert(.batteryStatus) }
+        if snapshot.compression != nil { caps.insert(.rawOutput) }
+        if snapshot.exposureIndex != nil { caps.insert(.isoControl) }
+        if snapshot.exposureTime != nil { caps.insert(.shutterControl) }
+        if let aperture = snapshot.fNumber, aperture > 0, aperture != .max {
+            caps.formUnion([.apertureControl, .manualFocusDrive])
+        }
+        return caps
+    }
+
     // MARK: - Helpers
 
-    public var logTail: String? {
-        lastLog
-    }
+    public var logTail: String? { lock.withLock { lastLog } }
 
     private func setStatus(_ status: CameraStatus) {
         lock.lock()

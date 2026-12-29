@@ -232,7 +232,7 @@ public enum StarDetector {
             return (sse, peak, bg)
         }
 
-        var lo = max(0.3, sigma0 * 0.5)
+        let lo = max(0.3, sigma0 * 0.5)
         var hi = min(4.0, sigma0 * 2.0)
         if hi <= lo { hi = lo + 0.2 }
         let phi = (sqrt(5.0) - 1) / 2

@@ -24,7 +24,12 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
     public var simulateTiming = true
     /// When set, the sky does not advance with wall time (deterministic tests).
     public var fixedSimulationTime: Double?
-    public var faults: [SimulatorFault] = []
+    private var faultQueue: [SimulatorFault] = []
+    public var faults: [SimulatorFault] {
+        get { lock.withLock { faultQueue } }
+        set { lock.withLock { faultQueue = newValue } }
+    }
+    public func inject(_ fault: SimulatorFault) { lock.withLock { faultQueue.append(fault) } }
     public var batteryPercent: Int = 78
 
     private var connectedAt: Date?
@@ -63,8 +68,10 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
                                capabilities: Self.allCapabilities,
                                notes: [L10n.text("当前画面和读数来自模拟相机")]))
         if simulateTiming { try? await sleep(0.35) }
-        connectedAt = Date()
-        captureCount = 0
+        lock.withLock {
+            connectedAt = Date()
+            captureCount = 0
+        }
         setStatus(CameraStatus(state: .connected, model: "AstroField Simulator",
                                firmware: "sim-1", lens: "SIM 35mm f/2.8",
                                batteryPercent: batteryPercent,
@@ -73,8 +80,10 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
     }
 
     public func disconnect() async {
-        liveViewOn = false
-        connectedAt = nil
+        lock.withLock {
+            liveViewOn = false
+            connectedAt = nil
+        }
         setStatus(CameraStatus(state: .disconnected, model: "AstroField Simulator",
                                capabilities: Self.allCapabilities,
                                notes: [L10n.text("模拟设备已断开")]))
@@ -90,12 +99,10 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
         guard settings.exposureSeconds > 0, settings.exposureSeconds <= 900 else {
             throw CameraError.unsupported(L10n.text("曝光 %@s", settings.exposureSeconds))
         }
-        if let aperture = settings.aperture, !(1.0...22.0).contains(aperture) {
+        if let aperture = settings.commandedAperture, !(1.0...22.0).contains(aperture) {
             throw CameraError.unsupported(L10n.text("光圈 f/%@", aperture))
         }
-        lock.lock()
-        self.settings = settings
-        lock.unlock()
+        lock.withLock { self.settings = settings }
     }
 
     // MARK: - Capture
@@ -106,29 +113,23 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
         var busySeconds: Double?
         var downloadExtra: Double = 0
         var forcedError: String?
-        lock.lock()
-        if !faults.isEmpty {
-            let fault = faults.removeFirst()
-            switch fault {
-            case .failNextCapture(let why): forcedError = why
-            case .busy(let seconds): busySeconds = seconds
-            case .slowDownload(let seconds): downloadExtra = seconds
-            case .disconnectAfter(let count):
-                if captureCount >= count {
-                    lock.unlock()
-                    liveViewOn = false
-                    setStatus(CameraStatus(state: .error(L10n.text("模拟断连")),
-                                           model: "AstroField Simulator",
-                                           capabilities: Self.allCapabilities,
-                                           notes: [L10n.text("模拟断连")]))
-                    throw CameraError.disconnected
-                }
-            }
+        let (fault, count, settings, sigma, sceneSnapshot) = lock.withLock {
+            (faultQueue.isEmpty ? nil : faultQueue.removeFirst(), captureCount, self.settings,
+             focusModel.focusSigma, scene)
         }
-        let settings = self.settings
-        let sigma = focusModel.focusSigma
-        let sceneSnapshot = scene
-        lock.unlock()
+        switch fault {
+        case .failNextCapture(let why): forcedError = why
+        case .busy(let seconds): busySeconds = seconds
+        case .slowDownload(let seconds): downloadExtra = seconds
+        case .disconnectAfter(let threshold) where count >= threshold:
+            lock.withLock { liveViewOn = false }
+            setStatus(CameraStatus(state: .error(L10n.text("模拟断连")),
+                                   model: "AstroField Simulator",
+                                   capabilities: Self.allCapabilities,
+                                   notes: [L10n.text("模拟断连")]))
+            throw CameraError.disconnected
+        default: break
+        }
 
         if let busySeconds {
             if simulateTiming { try? await sleep(busySeconds) }
@@ -140,7 +141,7 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
             try? await sleep(settings.exposureSeconds + downloadExtra)
         }
 
-        let time = simulationTime()
+        let time = lock.withLock { simulationTime() }
         let sky = SimulatorSky(scene: sceneSnapshot)
         let luma = sky.render(settings: settings,
                               focusSigma: sigma,
@@ -163,10 +164,10 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
                                  thumbnail: thumbnail,
                                  analysisLuma: luma,
                                  note: L10n.text("模拟图像，%@", sceneSnapshot.condition.displayName))
-        lock.lock()
-        captureCount += 1
-        lastCapture = record
-        lock.unlock()
+        lock.withLock {
+            captureCount += 1
+            lastCapture = record
+        }
         return record
     }
 
@@ -174,20 +175,17 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
 
     public func startLiveView() async throws {
         guard status.state.isConnected else { throw CameraError.disconnected }
-        liveViewOn = true
+        lock.withLock { liveViewOn = true }
     }
 
     public func stopLiveView() async {
-        liveViewOn = false
+        lock.withLock { liveViewOn = false }
     }
 
     public func livePreview() async throws -> LivePreview? {
         guard let luma = try await liveLumaPreview() else { return nil }
         guard let image = luma.displayImage() else { return nil }
-        lock.lock()
-        let sequence = liveSequence
-        let stretch = liveStretch
-        lock.unlock()
+        let (sequence, stretch) = lock.withLock { (liveSequence, liveStretch) }
 
         // The analysis image keeps the simulator's existing auto-stretched
         // preview. The monitor gets the same shared stretch the Nikon path uses,
@@ -213,15 +211,12 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
     /// instead of round-tripping through an 8-bit display image.
     public func liveLumaPreview() async throws -> LumaImage? {
         guard status.state.isConnected else { return nil }
-        lock.lock()
-        guard liveViewOn else { lock.unlock(); return nil }
-        let sceneSnapshot = scene
-        let settings = self.settings
-        let sigma = focusModel.focusSigma
-        let time = simulationTime()
-        liveSequence &+= 1
-        let sequence = liveSequence
-        lock.unlock()
+        let snapshot = lock.withLock { () -> (SimulatorScene, ExposureSettings, Double, Double, UInt64)? in
+            guard liveViewOn else { return nil }
+            liveSequence &+= 1
+            return (scene, self.settings, focusModel.focusSigma, simulationTime(), liveSequence)
+        }
+        guard let (sceneSnapshot, settings, sigma, time, sequence) = snapshot else { return nil }
 
         let width = max(160, sceneSnapshot.liveWidth)
         let height = max(90, Int(Double(width) * Double(sceneSnapshot.height) / Double(sceneSnapshot.width)))
@@ -244,9 +239,7 @@ public final class SimulatorCamera: CameraDevice, @unchecked Sendable {
         }
         guard steps >= 0 else { throw CameraError.unsupported(L10n.text("负步数")) }
         if simulateTiming { try? await sleep(focusModel.responseDelay) }
-        lock.lock()
-        focusModel.move(direction: direction, steps: steps)
-        lock.unlock()
+        lock.withLock { focusModel.move(direction: direction, steps: steps) }
     }
 
     // MARK: - Test / UI controls

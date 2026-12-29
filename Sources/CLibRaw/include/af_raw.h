@@ -20,6 +20,13 @@ int af_raw_decode_luma(const char *path,
                        int *black, int *white,
                        char **error);
 
+/* Same result and ownership as above. Set half_size to 0 for native crops. */
+int af_raw_decode_luma_sized(const char *path, int half_size,
+                             unsigned short **out,
+                             int *width, int *height,
+                             int *black, int *white,
+                             char **error);
+
 void af_raw_free(void *pointer);
 
 #ifdef __cplusplus

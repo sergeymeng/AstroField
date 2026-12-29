@@ -39,7 +39,7 @@ public final class SessionStacker: @unchecked Sendable {
     private var totalAdded = 0
     private var rejectedReasons: [String: Int] = [:]
     private var lastShift: (dx: Int, dy: Int)?
-    private var lastCoverage: Double = 1
+    private var lastCoverage: Double = 0
 
     public init(maxWidth: Int = 2_000) {
         self.maxWidth = maxWidth
@@ -56,11 +56,16 @@ public final class SessionStacker: @unchecked Sendable {
     public func add(_ image: LumaImage) -> Bool {
         lock.lock(); defer { lock.unlock() }
         totalAdded += 1
-        if live == nil {
-            live = LiveStacker(reference: image, maxWidth: maxWidth)
+        guard let live else {
+            guard let reference = LiveStacker.validated(reference: image, maxWidth: maxWidth) else {
+                rejectedReasons[L10n.text("星点不足，未参与叠加"), default: 0] += 1
+                return false
+            }
+            self.live = reference
+            lastCoverage = 1
             return true
         }
-        let update = live!.add(image)
+        let update = live.add(image)
         if update.accepted {
             if let shift = update.shift { lastShift = shift }
             lastCoverage = update.coverage
@@ -71,16 +76,26 @@ public final class SessionStacker: @unchecked Sendable {
         return update.accepted
     }
 
-    /// Current mean image and a summary. Returns nil before any frame.
+    /// Includes rejected candidates from before a reference was established.
+    public var summary: SessionStackSummary {
+        lock.lock(); defer { lock.unlock() }
+        return summaryLocked()
+    }
+
+    private func summaryLocked() -> SessionStackSummary {
+        let accepted = live?.countsSummary.accepted ?? 0
+        return SessionStackSummary(total: totalAdded, accepted: accepted,
+                                   rejected: totalAdded - accepted,
+                                   coverage: lastCoverage, rejectedReasons: rejectedReasons)
+    }
+
+    /// A reference by itself is not an aligned stack. Rejections remain
+    /// available through `summary` even when no result can be exported.
     public func result() -> (image: LumaImage, summary: SessionStackSummary)? {
         lock.lock(); defer { lock.unlock() }
-        guard let live, let mean = live.currentMean() else { return nil }
-        let counts = live.countsSummary
-        return (mean, SessionStackSummary(total: totalAdded,
-                                          accepted: counts.accepted,
-                                          rejected: counts.rejected,
-                                          coverage: lastCoverage,
-                                          rejectedReasons: rejectedReasons))
+        let summary = summaryLocked()
+        guard summary.accepted >= 2, let mean = live?.currentMean() else { return nil }
+        return (mean, summary)
     }
 
     public var lastAlignmentShift: (dx: Int, dy: Int)? {

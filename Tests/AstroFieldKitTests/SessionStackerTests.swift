@@ -50,7 +50,8 @@ final class SessionStackerTests: XCTestCase {
         XCTAssertEqual(result.summary.total, 3)
         XCTAssertEqual(result.summary.accepted, 2)
         XCTAssertEqual(result.summary.rejected, 1)
-        XCTAssertGreaterThan(result.summary.coverage, 0.9)
+        XCTAssertEqual(result.summary.coverage, (333.0 * 256.0) / (340.0 * 260.0),
+                       accuracy: 1e-6)
         XCTAssertTrue(result.summary.reasonText.contains(L10n.text("星点不足，未参与叠加")),
                       result.summary.reasonText)
         XCTAssertEqual(result.image.width, 340)
@@ -61,5 +62,44 @@ final class SessionStackerTests: XCTestCase {
         let stacker = SessionStacker(maxWidth: 200)
         XCTAssertNil(stacker.result())
         XCTAssertFalse(stacker.hasReference)
+    }
+
+    func testNoExportUntilTwoAcceptedFramesAndCountsRejectedReferences() throws {
+        let bad = LumaImage.zeros(width: 50, height: 50)
+        let valid = starImage(width: 220, height: 180,
+                              stars: [(48, 35, 8_000, 1.8), (124, 104, 9_000, 1.8),
+                                      (176, 82, 7_000, 1.8), (73, 145, 10_000, 1.8)])
+        let batch = SessionStacker()
+        XCTAssertFalse(batch.add(bad))
+        XCTAssertFalse(batch.hasReference)
+        XCTAssertEqual(batch.summary.coverage, 0)
+        XCTAssertTrue(batch.add(valid))
+        XCTAssertNil(batch.result())
+        XCTAssertTrue(batch.add(valid))
+        let result = try XCTUnwrap(batch.result())
+        XCTAssertEqual(result.summary.accepted, 2)
+        XCTAssertEqual(result.summary.rejected, 1)
+        XCTAssertEqual(result.summary.total, 3)
+        XCTAssertEqual(result.summary.rejectedReasons[L10n.text("星点不足，未参与叠加")], 1)
+
+        XCTAssertNil(LiveStacker.validated(reference: bad))
+        let live = LiveStacker(reference: bad)
+        XCTAssertNil(live.currentMean())
+        XCTAssertTrue(live.add(valid).accepted)
+        XCTAssertEqual(live.countsSummary.accepted, 1)
+        XCTAssertEqual(live.countsSummary.rejected, 1)
+        live.reset(with: bad)
+        XCTAssertNil(live.currentMean())
+    }
+
+    func testCoverageIsIntersectionAcrossOppositeShifts() {
+        let stars = [(100.0, 35.0), (124, 104), (180, 82), (145, 145)]
+        let stack = SessionStacker()
+        for dx in [0.0, 55.0, -40.0] {
+            let image = starImage(width: 300, height: 180,
+                                  stars: stars.map { ($0.0 + dx, $0.1, 9_000, 1.8) })
+            XCTAssertTrue(stack.add(image))
+        }
+        XCTAssertEqual(stack.summary.coverage, 205.0 / 300, accuracy: 1e-6)
     }
 }

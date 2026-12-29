@@ -18,7 +18,8 @@ executables=()
 for arch in "${arches[@]}"; do
   swift build -c "$CONFIG" --arch "$arch" --product AstroField
   bin_dir=$(swift build -c "$CONFIG" --arch "$arch" --show-bin-path)
-  executables+=("$bin_dir/AstroField")
+  cp "$bin_dir/AstroField" ".build/AstroField-$arch"
+  executables+=(".build/AstroField-$arch")
 done
 
 APP="dist/AstroField.app"
@@ -44,8 +45,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>AstroField</string>
   <key>CFBundleDisplayName</key><string>AstroField</string>
   <key>CFBundleIdentifier</key><string>com.astrofield.app</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>0.1.1</string>
   <key>CFBundleExecutable</key><string>AstroField</string>
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -57,6 +58,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+if (( ${#executables[@]} > 1 )); then
+  # Some Xcode versions parse a second architecture as an extra input file.
+  for arch in "${arches[@]}"; do
+    lipo "$APP/Contents/MacOS/AstroField" -verify_arch "$arch"
+  done
+fi
 codesign --force --deep --sign - "$APP" >/dev/null
+codesign --verify --deep --strict "$APP"
 echo "built $APP"
 echo "launch: open $APP"

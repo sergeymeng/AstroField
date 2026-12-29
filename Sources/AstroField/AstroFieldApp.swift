@@ -77,13 +77,17 @@ struct AstroFieldApp: App {
                     model.toggleStartPause()
                 }
                 .keyboardShortcut(.space, modifiers: [])
+                .disabled(!model.canToggleSequence)
                 Button(L10n.text("停止")) { model.stopSequence() }
                     .keyboardShortcut(.escape, modifiers: [])
+                    .disabled(!model.isRunning)
                 Divider()
                 Button(L10n.text("试拍一张")) { model.captureOnce() }
                     .keyboardShortcut(.return, modifiers: [.command])
+                    .disabled(!model.canBeginCapture)
                 Button(L10n.text("自动对焦")) { model.runAutoFocus() }
                     .keyboardShortcut("f", modifiers: [.command])
+                    .disabled(!model.canAutoFocus)
             }
             CommandMenu(L10n.text("视图")) {
                 Toggle(L10n.text("九宫格"), isOn: $model.showGrid)

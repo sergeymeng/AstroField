@@ -5,16 +5,19 @@ struct RightPanelView: View {
     @Environment(\.palette) private var palette
     @EnvironmentObject private var model: AppModel
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
                     PlanPanel()
                     AutoPanel().id("auto")
+                    if model.manualLens { FocusPanel().id("focus") }
                     GroupsPanel()
                     DarkPanel().id("dark")
                     SessionPanel().id("session")
-                    FocusPanel()
+                    if !model.manualLens { FocusPanel().id("focus") }
                     ViewfinderPanel().id("viewfinder")
                     AnalysisPanel()
                     TrialPanel()
@@ -25,7 +28,7 @@ struct RightPanelView: View {
             }
             .onChange(of: model.panelScrollTarget) { _, target in
                 guard let target else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     proxy.scrollTo(target, anchor: .top)
                 }
                 model.panelScrollTarget = nil
@@ -40,27 +43,14 @@ struct RightPanelView: View {
 private struct AutoPanel: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.palette) private var palette
-    @State private var focalText = ""
 
     var body: some View {
         PanelSection(title: "AUTO",
                      subtitle: model.autoExposure.isRunning ? L10n.text("搜索中") : L10n.text("星空自动曝光"),
                      help: L10n.text("按焦距估算能拍多久才会拖线，再试拍调整天空亮度。焦距留空时会读取第一张照片的 EXIF。"),
                      expandedByDefault: true) {
+            LensControls()
             HStack(spacing: 8) {
-                TextField(L10n.text("焦距 mm（留空读 EXIF）"), text: $focalText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(CinemaFont.tiny(10))
-                    .frame(width: 150)
-                    .onChange(of: focalText) { _, value in
-                        let trimmed = value.trimmingCharacters(in: .whitespaces)
-                        if trimmed.isEmpty {
-                            model.plan.focalLengthMM = nil
-                        } else if let focal = Double(trimmed), focal > 0 {
-                            model.plan.focalLengthMM = focal
-                        }
-                    }
-                Spacer()
                 Button(model.autoExposure.isRunning ? L10n.text("搜索中…") : L10n.text("星空 Auto")) {
                     model.runAutoExposure()
                 }
@@ -71,9 +61,6 @@ private struct AutoPanel: View {
                         .buttonStyle(CinemaButtonStyle(danger: true, compact: true))
                 }
             }
-
-            InfoRow(label: L10n.text("焦距"),
-                    value: model.plan.focalLengthMM.map { String(format: "%.0f mm", $0) } ?? L10n.text("未记录"))
 
             if !model.autoExposure.message.isEmpty {
                 Text(model.autoExposure.message)
@@ -126,32 +113,35 @@ private struct PlanPanel: View {
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Toggle(L10n.text("曝光渐变（黎明/黄昏延时）"), isOn: rampToggle)
-                .toggleStyle(.checkbox)
-                .font(CinemaFont.label(11))
-            if model.plan.ramp != nil {
-                HStack(spacing: 6) {
-                    Text(L10n.text("起"))
-                        .font(CinemaFont.tiny(10))
-                        .foregroundStyle(palette.textDim)
-                    TextField(L10n.text("秒"), value: rampStart, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 64)
-                    Text(L10n.text("止"))
-                        .font(CinemaFont.tiny(10))
-                        .foregroundStyle(palette.textDim)
-                    TextField(L10n.text("秒"), value: rampEnd, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 64)
-                    Picker("", selection: rampCurve) {
-                        ForEach(ExposureRamp.Curve.allCases, id: \.self) { curve in
-                            Text(curve.displayName).tag(curve)
+            Group {
+                Toggle(L10n.text("曝光渐变（黎明/黄昏延时）"), isOn: rampToggle)
+                    .toggleStyle(.checkbox)
+                    .font(CinemaFont.label(11))
+                if model.plan.ramp != nil {
+                    HStack(spacing: 6) {
+                        Text(L10n.text("起"))
+                            .font(CinemaFont.tiny(10))
+                            .foregroundStyle(palette.textDim)
+                        TextField(L10n.text("秒"), value: rampStart, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 64)
+                        Text(L10n.text("止"))
+                            .font(CinemaFont.tiny(10))
+                            .foregroundStyle(palette.textDim)
+                        TextField(L10n.text("秒"), value: rampEnd, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 64)
+                        Picker("", selection: rampCurve) {
+                            ForEach(ExposureRamp.Curve.allCases, id: \.self) { curve in
+                                Text(curve.displayName).tag(curve)
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 74)
                     }
-                    .labelsHidden()
-                    .frame(width: 74)
                 }
             }
+            .disabled(!model.canEditPlan)
 
             if !model.planIssues.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
@@ -192,6 +182,7 @@ private struct PlanPanel: View {
                         .foregroundStyle(palette.textSecondary)
                 }
                 .menuStyle(.borderlessButton)
+                .disabled(!model.canEditPlan)
                 .fixedSize()
                 Spacer()
             }
@@ -331,24 +322,25 @@ private struct GroupsPanel: View {
                                     }
                                 }
                             } label: {
-                                Text(focusLabel(group.focusOffsetSteps))
+                                Text(model.manualLens || group.plan.usesManualLens ? L10n.text("手动") : focusLabel(group.focusOffsetSteps))
                                     .font(CinemaFont.label(10))
                                     .foregroundStyle(palette.textSecondary)
                             }
                             .menuStyle(.borderlessButton)
+                            .disabled(!model.supportsFocusDrive || group.plan.usesManualLens)
                             .fixedSize()
                             Spacer()
                         }
                     }
                 }
                 .padding(.vertical, 5)
+                .disabled(!model.canEditPlan)
             }
 
             HStack(spacing: 8) {
                 Button(L10n.text("开始分组")) { model.startGroupShoot() }
                     .buttonStyle(CinemaButtonStyle(prominent: true, compact: true))
-                    .disabled(model.isRunning || !model.status.state.isConnected
-                              || !model.groups.contains(where: { $0.enabled }))
+                    .disabled(!model.canBeginCapture || !model.groups.contains(where: { $0.enabled }))
                 Spacer()
                 Text(L10n.text("%@ 组启用", model.groups.filter { $0.enabled }.count))
                     .font(CinemaFont.tiny(9))
@@ -370,64 +362,81 @@ private struct FocusPanel: View {
 
     var body: some View {
         PanelSection(title: "FOCUS",
-                         subtitle: model.focus.isRunning ? L10n.text("搜索中") : L10n.text("对焦"),
-                         help: L10n.text("搜索时镜头会向两个方向移动。拍完验证帧后，比较星点的 FWHM，数值越小，星点越紧。方向 1 和 2 随镜头而异。")) {
-            HStack(spacing: 6) {
-                Button(model.focus.isRunning ? L10n.text("搜索中…") : L10n.text("自动对焦")) {
-                    model.runAutoFocus()
-                }
-                .buttonStyle(CinemaButtonStyle(compact: true))
-                .disabled(!model.canAutoFocus)
-
-                if model.focus.isRunning {
-                    Button(L10n.text("取消")) { model.cancelFocus() }
-                        .buttonStyle(CinemaButtonStyle(danger: true, compact: true))
-                }
-                Button(model.focusBracketRunning ? L10n.text("包围中…") : L10n.text("焦点包围")) {
-                    model.runFocusBracket()
-                }
-                .buttonStyle(CinemaButtonStyle(compact: true))
-                .disabled(model.focusBracketRunning || !model.canAutoFocus)
-                Spacer()
-            }
-
-            if !model.focus.message.isEmpty {
-                Text(model.focus.message)
-                    .font(CinemaFont.tiny(10))
-                    .foregroundStyle(model.focus.result?.status == .confirmed
-                                     ? palette.textSecondary : palette.amber)
+                         subtitle: model.manualLens ? L10n.text("手动镜头") : (model.focus.isRunning ? L10n.text("搜索中") : L10n.text("对焦")),
+                         help: model.manualLens ? L10n.text("星点越小，FWHM 越低。请在相同放大倍率下比较。") : L10n.text("搜索时镜头会向两个方向移动。拍完验证帧后，比较星点的 FWHM，数值越小，星点越紧。方向 1 和 2 随镜头而异。")) {
+            if model.manualLens {
+                Text(L10n.text("将亮星移到画面中央，放大取景，缓慢转动对焦环。星点最小时试拍确认。"))
+                    .font(CinemaFont.label(12))
+                    .foregroundStyle(palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            FocusCurveView(samples: model.focus.samples,
-                           bestSteps: model.focus.result?.bestRelativeSteps)
-
-            if let result = model.focus.result {
+                InfoRow(label: L10n.text("实时 FWHM"),
+                        value: model.liveFWHM.map { String(format: "%.2f px", $0) } ?? "—")
+                Button(L10n.text("放大取景 4×")) {
+                    model.setLiveAssist(true)
+                    model.setMonitorMode(.live)
+                    model.setLiveZoom(.x4)
+                }
+                .buttonStyle(CinemaButtonStyle(compact: true))
+                .disabled(!model.status.state.isConnected || !model.status.capabilities.contains(.liveView)
+                          || (model.isRunning && !model.isPaused) || model.focus.isRunning)
+            } else {
                 HStack(spacing: 6) {
-                    StatusChip(text: result.status.displayText,
-                               color: result.status == .confirmed ? palette.selected : palette.amber)
-                    Spacer()
-                    Text(String(format: L10n.text("置信 %.0f%%"), result.confidence * 100))
-                        .font(CinemaFont.tiny(10))
-                        .foregroundStyle(palette.textDim)
-                        .monospacedDigit()
-                }
-                if let baseline = result.baseline, let best = result.best {
-                    InfoRow(label: "FWHM",
-                            value: String(format: "%.2f → %.2f", baseline.medianFWHM, best.medianFWHM))
-                    InfoRow(label: L10n.text("样本数"), value: "\(result.samples.count)")
-                }
-            }
+                    Button(model.focus.isRunning ? L10n.text("搜索中…") : L10n.text("自动对焦")) {
+                        model.runAutoFocus()
+                    }
+                    .buttonStyle(CinemaButtonStyle(compact: true))
+                    .disabled(!model.canAutoFocus)
 
-            Text(L10n.text("手动微调"))
-                .font(CinemaFont.tiny(10))
-                .foregroundStyle(palette.textDim)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 4),
-                                GridItem(.flexible(), spacing: 4)], spacing: 4) {
-                nudgeButton(L10n.text("方向 1  +50"), .one, 50)
-                nudgeButton(L10n.text("方向 1  +10"), .one, 10)
-                nudgeButton(L10n.text("方向 2  +10"), .two, 10)
-                nudgeButton(L10n.text("方向 2  +50"), .two, 50)
+                    if model.focus.isRunning {
+                        Button(L10n.text("取消")) { model.cancelFocus() }
+                            .buttonStyle(CinemaButtonStyle(danger: true, compact: true))
+                    }
+                    Button(model.focusBracketRunning ? L10n.text("包围中…") : L10n.text("焦点包围")) {
+                        model.runFocusBracket()
+                    }
+                    .buttonStyle(CinemaButtonStyle(compact: true))
+                    .disabled(model.focusBracketRunning || !model.canAutoFocus)
+                    Spacer()
+                }
+
+                if !model.focus.message.isEmpty {
+                    Text(model.focus.message)
+                        .font(CinemaFont.tiny(10))
+                        .foregroundStyle(model.focus.result?.status == .confirmed
+                                         ? palette.textSecondary : palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                FocusCurveView(samples: model.focus.samples,
+                               bestSteps: model.focus.result?.bestRelativeSteps)
+
+                if let result = model.focus.result {
+                    HStack(spacing: 6) {
+                        StatusChip(text: result.status.displayText,
+                                   color: result.status == .confirmed ? palette.selected : palette.amber)
+                        Spacer()
+                        Text(String(format: L10n.text("置信 %.0f%%"), result.confidence * 100))
+                            .font(CinemaFont.tiny(10))
+                            .foregroundStyle(palette.textDim)
+                            .monospacedDigit()
+                    }
+                    if let baseline = result.baseline, let best = result.best {
+                        InfoRow(label: "FWHM",
+                                value: String(format: "%.2f → %.2f", baseline.medianFWHM, best.medianFWHM))
+                        InfoRow(label: L10n.text("样本数"), value: "\(result.samples.count)")
+                    }
+                }
+
+                Text(L10n.text("手动微调"))
+                    .font(CinemaFont.tiny(10))
+                    .foregroundStyle(palette.textDim)
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 4),
+                                    GridItem(.flexible(), spacing: 4)], spacing: 4) {
+                    nudgeButton(L10n.text("方向 1  +50"), .one, 50)
+                    nudgeButton(L10n.text("方向 1  +10"), .one, 10)
+                    nudgeButton(L10n.text("方向 2  +10"), .two, 10)
+                    nudgeButton(L10n.text("方向 2  +50"), .two, 50)
+                }
             }
 
             if model.canControlCameraScreen {
@@ -447,7 +456,7 @@ private struct FocusPanel: View {
             model.nudgeFocus(direction: direction, steps: steps)
         }
         .buttonStyle(CinemaButtonStyle(compact: true))
-        .disabled(!model.status.state.isConnected || model.isRunning)
+        .disabled(!model.canNudgeFocus)
     }
 }
 
@@ -464,9 +473,9 @@ private struct ViewfinderPanel: View {
                     model.toggleFindStarMode()
                 }
                 .buttonStyle(CinemaButtonStyle(prominent: !model.findStarMode, compact: true))
-                .disabled(!model.findStarMode && !model.canUseFindStarMode)
+                .disabled(!model.canToggleFinder)
 
-                if model.findStarMode {
+                if model.findStarMode && model.supportsFocusDrive {
                     Button(L10n.text("对焦最亮星")) {
                         model.focusBrightestStar()
                     }
@@ -513,6 +522,7 @@ private struct ViewfinderPanel: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 116)
+                .accessibilityLabel(L10n.text("取景放大倍率"))
                 .disabled(!model.liveAssistEnabled)
             }
 
@@ -907,7 +917,7 @@ private struct QualityPanel: View {
             Toggle(L10n.text("自动重新对焦"), isOn: $model.quality.autoRefocus)
                 .toggleStyle(.checkbox)
                 .font(CinemaFont.label(11))
-                .disabled(!model.status.capabilities.contains(.manualFocusDrive))
+                .disabled(!model.supportsFocusDrive)
 
             InfoRow(label: L10n.text("合格张数"), value: "\(model.quality.qualified)")
             if !model.quality.lastAction.isEmpty {
@@ -936,13 +946,13 @@ private struct TrialPanel: View {
             HStack(spacing: 6) {
                 Button(L10n.text("快门试拍")) { model.runShutterTrial() }
                     .buttonStyle(CinemaButtonStyle(compact: true))
-                    .disabled(model.isTrialRunning || model.isRunning)
+                    .disabled(!model.canBeginCapture)
                 Button(L10n.text("光圈试拍")) { model.runApertureTrial() }
                     .buttonStyle(CinemaButtonStyle(compact: true))
-                    .disabled(model.isTrialRunning || model.isRunning)
+                    .disabled(!model.canBeginCapture || model.manualLens || !model.status.capabilities.contains(.apertureControl))
                 Button(L10n.text("包围试拍")) { model.runBracketTrial() }
                     .buttonStyle(CinemaButtonStyle(compact: true))
-                    .disabled(model.isTrialRunning || model.isRunning)
+                    .disabled(!model.canBeginCapture)
                 Spacer()
             }
 

@@ -14,6 +14,9 @@ public enum ImageLoader {
             if let filter = CIRAWFilter(imageURL: url) {
                 let size = filter.nativeSize
                 if size.width > 1, size.height > 1 {
+                    if (5...8).contains(filter.orientation.rawValue) {
+                        return (Int(size.height), Int(size.width))
+                    }
                     return (Int(size.width), Int(size.height))
                 }
             }
@@ -23,6 +26,10 @@ public enum ImageLoader {
               let width = props[kCGImagePropertyPixelWidth] as? Int,
               let height = props[kCGImagePropertyPixelHeight] as? Int else {
             return nil
+        }
+        if let orientation = props[kCGImagePropertyOrientation] as? Int,
+           (5...8).contains(orientation) {
+            return (height, width)
         }
         return (width, height)
     }
@@ -39,33 +46,30 @@ public enum ImageLoader {
         return context.createCGImage(image, from: rect)
     }
 
-    /// Decoded luminance for measurement. `crop` is in native pixel coordinates.
-    public static func luma(url: URL, maxWidth: Int? = 2400,
-                            crop: CGRect? = nil) -> LumaImage? {
+    /// Decode a native-resolution image or a region in top-left, oriented pixel
+    /// coordinates. A requested crop always takes precedence over preview scaling.
+    public static func fullResolutionLuma(url: URL, crop: CGRect? = nil) -> LumaImage? {
         #if ASTROFIELD_LIBRAW
-        if isRaw(url), let linear = LibRawDecoder.decode(url: url) {
-            var image = linear.image
-            if let crop {
-                let native = dimensions(url: url) ?? (image.width, image.height)
-                let scaleX = Double(image.width) / Double(max(1, native.0))
-                let scaleY = Double(image.height) / Double(max(1, native.1))
-                let rect = CGRect(x: crop.minX * scaleX,
-                                  y: crop.minY * scaleY,
-                                  width: crop.width * scaleX,
-                                  height: crop.height * scaleY)
-                if let cropped = image.cropped(x: Int(rect.minX), y: Int(rect.minY),
-                                               width: Int(rect.width),
-                                               height: Int(rect.height)) {
-                    image = cropped
-                }
-            } else if let maxWidth, image.width > maxWidth {
-                image = image.downsampled(maxWidth: maxWidth)
-            }
-            return image
+        if isRaw(url), let linear = LibRawDecoder.decode(url: url, fullResolution: true, crop: crop) {
+            return linear.image
         }
         #endif
         guard let image = ciImage(url: url) else { return nil }
-        return luma(from: image, maxWidth: maxWidth, crop: crop)
+        return luma(from: image, maxWidth: nil, crop: crop)
+    }
+
+    /// Decoded luminance for measurement. `crop` is in native pixel coordinates.
+    public static func luma(url: URL, maxWidth: Int? = 2400,
+                            crop: CGRect? = nil) -> LumaImage? {
+        if let crop { return fullResolutionLuma(url: url, crop: crop) }
+        #if ASTROFIELD_LIBRAW
+        if isRaw(url), let linear = LibRawDecoder.decode(url: url) {
+            guard let maxWidth else { return linear.image }
+            return linear.image.downsampled(maxWidth: maxWidth)
+        }
+        #endif
+        guard let image = ciImage(url: url) else { return nil }
+        return luma(from: image, maxWidth: maxWidth, crop: nil)
     }
 
     public static func luma(fromJPEG data: Data) -> LumaImage? {
@@ -136,7 +140,11 @@ public enum ImageLoader {
         let extent = image.extent
         guard extent.width > 1, extent.height > 1 else { return nil }
         if let crop {
-            let rect = crop.intersection(extent)
+            // Core Image's origin is bottom-left. LumaImage and the UI both
+            // address rows from the top of the oriented image.
+            let rect = CGRect(x: extent.minX + crop.minX, y: extent.maxY - crop.maxY,
+                              width: crop.width, height: crop.height)
+                .integral.intersection(extent)
             guard !rect.isEmpty else { return nil }
             working = image.cropped(to: rect)
                 .transformed(by: CGAffineTransform(translationX: -rect.origin.x,

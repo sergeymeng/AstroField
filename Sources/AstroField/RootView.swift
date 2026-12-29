@@ -74,7 +74,7 @@ struct StatusBarView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .tracking(2.4)
                     .foregroundStyle(palette.text)
-                Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0")
+                Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1")
                     .font(CinemaFont.micro(8))
                     .tracking(1)
                     .foregroundStyle(palette.textDim)
@@ -84,7 +84,7 @@ struct StatusBarView: View {
             Rectangle().fill(palette.divider).frame(width: 0.6, height: 16)
                 .padding(.horizontal, 14)
 
-            sourceMenu
+            sourceMenu.disabled(!model.canChangeSource)
 
             Rectangle().fill(palette.divider).frame(width: 0.6, height: 16)
                 .padding(.horizontal, 12)
@@ -144,7 +144,7 @@ struct StatusBarView: View {
         var parts: [String] = []
         if model.status.capabilities.contains(.liveView) { parts.append("LV") }
         if model.status.capabilities.contains(.rawOutput) { parts.append("RAW") }
-        if model.status.capabilities.contains(.manualFocusDrive) { parts.append("MF") }
+        if model.supportsFocusDrive { parts.append("MF") }
         return parts.joined(separator: "   ")
     }
 

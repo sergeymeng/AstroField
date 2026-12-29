@@ -210,6 +210,54 @@ private final class CancelFlag: @unchecked Sendable {
     }
 }
 
+/// Keep the source of the FWHM readings fixed throughout a search. A
+/// downloaded JPEG has a different pixel scale from the LiveView stream.
+private actor CameraFocusProbe: FocusProbe {
+    private let camera: CameraDevice
+    private let cancel: CancelFlag
+    private enum Source { case live, still }
+    private var source: Source?
+
+    init(camera: CameraDevice, cancel: CancelFlag) {
+        self.camera = camera
+        self.cancel = cancel
+    }
+
+    func measure() async throws -> FocusMeasurement {
+        guard !cancel.isSet else { throw CancellationError() }
+        if source != .still {
+            let luma: LumaImage?
+            if let simulator = camera as? SimulatorCamera {
+                try await Task.sleep(nanoseconds: 40_000_000)
+                luma = try await simulator.liveLumaPreview()
+            } else {
+                luma = try await camera.livePreview().flatMap { LumaImage.from(cgImage: $0.image) }
+            }
+            if let luma {
+                let center = CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
+                let region = StarDetector.measureFast(in: luma, region: center)
+                let measured = region.starCount >= 5 ? region : StarDetector.measureFast(in: luma)
+                if measured.starCount >= 5 || source == .live {
+                    source = .live
+                    return measured
+                }
+            } else if source == .live {
+                return FocusMeasurement(medianFWHM: 0, starCount: 0, medianEccentricity: 0)
+            }
+            source = .still
+        }
+        guard !cancel.isSet else { throw CancellationError() }
+        let record = try await camera.capture(sequence: -1)
+        if !cancel.isSet { try await camera.startLiveView() }
+        return AppModel.focusMeasurement(for: record)
+    }
+
+    func move(signedSteps: Int) async throws {
+        guard !cancel.isSet else { throw CancellationError() }
+        try await camera.focusDrive(direction: signedSteps > 0 ? .one : .two, steps: abs(signedSteps))
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     // MARK: - Published state
@@ -219,7 +267,14 @@ final class AppModel: ObservableObject {
     @Published var isConnecting = false
     @Published var isSingleShot = false
 
-    @Published var plan = CapturePlan()
+    @Published var plan = CapturePlan() {
+        didSet {
+            if oldValue.usesManualLens != plan.usesManualLens {
+                (camera as? NikonCamera)?.setManualLens(plan.usesManualLens)
+                if plan.usesManualLens { quality.autoRefocus = false }
+            }
+        }
+    }
     @Published var presets: [CapturePreset] = []
     @Published var presetName = ""
 
@@ -306,9 +361,14 @@ final class AppModel: ObservableObject {
 
     private(set) var camera: CameraDevice?
     private var simulator: SimulatorCamera?
-    private var runner: SequenceRunner?
+    @Published private var runner: SequenceRunner?
+    @Published private var lensCommandRunning = false
+    @Published private var finderChanging = false
+    @Published private var stopping = false
+    private var refocusPending = false
+    private var refocusInProgress = false
     private var runnerTask: Task<Void, Never>?
-    private var currentRunID: UUID?
+    var currentRunID: UUID?
     private var liveTask: Task<Void, Never>?
     private var liveViewStarted = false
     private var liveAnalysisBusy = false
@@ -326,40 +386,49 @@ final class AppModel: ObservableObject {
     private var finderTestAttempted = false
     private var finderTestRunning = false
     private var pendingRestore: ExposureSettings?
-    private var analysisChain: Task<Void, Never>?
+    var inspectionTask: Task<Void, Never>?
+    var inspectionRequest: UInt64 = 0
     private var focusTask: Task<Void, Never>?
     private var groupTask: Task<Void, Never>?
     private var groupStopRequested = false
     private let focusCancel = CancelFlag()
     private let autoCancel = CancelFlag()
     private var autoTask: Task<Void, Never>?
-    private var stacker: LiveStacker?
-    private var trailStacker: StarTrailStacker?
-    private var stackedIDs: Set<UUID> = []
-    private var qualityEngines: [String: QualityEngine] = [:]
+    var stacker: LiveStacker?
+    var trailStacker: StarTrailStacker?
+    var stackedIDs: Set<UUID> = []
+    private var qualityEngines: [String: QualityEngine] {
+        get { sessionPipeline.qualityEngines }
+        set { sessionPipeline.qualityEngines = newValue }
+    }
     private var ticker: Timer?
-    private var sequenceCounter = 0
-    private var userPinnedSelection = false
-    private let presetStore = PresetStore()
-    private let lensStore = LensProfileStore()
-    private let darkLibrary: DarkLibrary
-    private let sessionStore: SessionStore
-    private var sidecarByFrameID: [UUID: FrameSidecar] = [:]
-    private var sessionWriteChain: Task<Void, Never>?
+    var sequenceCounter = 0
+    var userPinnedSelection = false
+    private let presetStore: PresetStore
+    private let lensStore: LensProfileStore
+    let darkLibrary: DarkLibrary
+    let sessionStore: SessionStore
+    var sessionPipeline = SessionPipeline()
+    var simulatorFiles: [UUID: URL] = [:]
     private var darkRunID: UUID?
 
     // MARK: - Init
 
-    init() {
+    init(storageRoot: URL? = nil, launch: Bool = true) {
         let env = ProcessInfo.processInfo.environment
+        let support = storageRoot ?? env["ASTROFIELD_SUPPORT_ROOT"].flatMap {
+            $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
+        }
+        presetStore = PresetStore(directory: support)
+        lensStore = LensProfileStore(directory: support)
         let darkDirectory = env["ASTROFIELD_DARK_DIR"].flatMap {
             $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
         }
         let sessionRoot = env["ASTROFIELD_SESSION_ROOT"].flatMap {
             $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
         }
-        darkLibrary = DarkLibrary(directory: darkDirectory)
-        sessionStore = SessionStore(root: sessionRoot)
+        darkLibrary = DarkLibrary(directory: storageRoot?.appendingPathComponent("darks") ?? darkDirectory)
+        sessionStore = SessionStore(root: storageRoot?.appendingPathComponent("sessions") ?? sessionRoot)
         darkMetas = darkLibrary.all()
         presets = presetStore.load()
         if let last = presetStore.lastPlan() {
@@ -371,6 +440,7 @@ final class AppModel: ObservableObject {
         }
         nightMode = env["ASTROFIELD_NIGHT"] == "1"
         lensProfileCount = lensStore.load().count
+        guard launch else { return }
         observePowerEvents()
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.now = Date() }
@@ -418,7 +488,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func runDemoIfNeeded(_ name: String?) async {        guard let name, name != "idle", name != "disconnected" else { return }
+    private func runDemoIfNeeded(_ name: String?) async {
+        guard let name, name != "idle", name != "disconnected" else { return }
         switch name {
         case "exposing":
             plan.start = .delay(seconds: 2)
@@ -430,11 +501,14 @@ final class AppModel: ObservableObject {
             plan.start = .delay(seconds: 60)
             plan.end = .count(3)
             startSequence()
+        case "manual":
+            guard sourceKind == .simulator else { return }
+            setManualLens(true)
+            plan.aperture = 2.0
+            plan.focalLengthMM = 24
+            setLiveZoom(.x2)
         case "focus":
             setSimulatorFocus(380)
-            plan.start = .delay(seconds: 120)
-            startSequence()
-            try? await Task.sleep(nanoseconds: 800_000_000)
             runAutoFocus()
         case "stack":
             plan.start = .immediate
@@ -651,7 +725,7 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 5_500_000_000)
             setMonitorMode(.stack)
         case "error":
-            simulator?.faults.append(.failNextCapture(L10n.text("演示：模拟曝光失败")))
+            simulator?.inject(.failNextCapture(L10n.text("演示：模拟曝光失败")))
             captureOnce()
         default:
             break
@@ -670,7 +744,7 @@ final class AppModel: ObservableObject {
     // MARK: - Derived
 
     var isRunning: Bool {
-        if groupRunning { return true }
+        if groupRunning || runner != nil { return true }
         switch progress.phase {
         case .waitingToStart, .exposing, .waitingInterval, .paused, .stopping:
             return true
@@ -693,20 +767,50 @@ final class AppModel: ObservableObject {
         groupModeActive ? groupTotals.failed + (groupRunning ? progress.failed : 0) : progress.failed
     }
 
-    var canAutoFocus: Bool {
-        status.state.isConnected
-            && status.capabilities.contains(.manualFocusDrive)
-            && !isRunning
+    /// One admission rule for toolbar, menu commands and programmatic requests.
+    var cameraOccupied: Bool {
+        isSingleShot || darkCollecting || isTrialRunning || focusBracketRunning ||
+        autoExposure.isRunning || focus.isRunning || lensCommandRunning || finderTestRunning ||
+        finderChanging || findStarMode || refocusInProgress
     }
 
-    var canNudgeFocus: Bool {
-        guard status.state.isConnected,
-              status.capabilities.contains(.manualFocusDrive),
-              !findStarMode else { return false }
-        switch progress.phase {
-        case .exposing, .stopping: return false
-        default: return true
+    var canChangeSource: Bool { !isConnecting && !isRunning && !cameraOccupied }
+    var canBeginCapture: Bool { canChangeSource && status.state.isConnected }
+    var canEditPlan: Bool {
+        !isConnecting && !cameraOccupied && !groupRunning && (!isRunning || isPaused) && !stopping
+    }
+    var canToggleSequence: Bool {
+        isRunning ? (runner != nil && status.state.isConnected && !cameraOccupied && !stopping)
+                  : canBeginCapture
+    }
+    var manualLens: Bool { plan.usesManualLens }
+    var supportsFocusDrive: Bool {
+        !manualLens && activeGroup?.plan.usesManualLens != true &&
+            status.capabilities.contains(.manualFocusDrive)
+    }
+    var canAutoFocus: Bool { canBeginCapture && supportsFocusDrive }
+    var canNudgeFocus: Bool { canAutoFocus }
+
+    func setManualLens(_ enabled: Bool) {
+        guard canEditPlan, manualLens != enabled else { return }
+        plan.usesManualLens = enabled
+        plan.focalLengthMM = nil
+        if enabled {
+            plan.aperture = nil
+            if status.capabilities.contains(.liveView) { setLiveAssist(true) }
         }
+        presetStore.saveLastPlan(plan)
+    }
+
+    /// A plan loaded from disk must not re-enable motor control on a manual lens.
+    func effectivePlan(_ candidate: CapturePlan) -> CapturePlan {
+        var result = candidate
+        if manualLens {
+            result.usesManualLens = true
+            result.aperture = plan.aperture
+            result.focalLengthMM = plan.focalLengthMM
+        }
+        return result
     }
 
     var planIssues: [String] {
@@ -734,14 +838,14 @@ final class AppModel: ObservableObject {
             }
             return liveImage
         case .last:
-            if analysisCrop != .full, let analysisPreview {
+            if analysisCrop != .full {
                 return analysisPreview
             }
-            return selectedRecord?.preview ?? records.last?.preview
+            return selectedRecord?.preview
         case .stack:
             return stackImage
         case .compare:
-            return selectedRecord?.preview ?? records.last?.preview
+            return selectedRecord?.preview
         }
     }
 
@@ -789,7 +893,7 @@ final class AppModel: ObservableObject {
     // MARK: - Camera lifecycle
 
     func connect(_ kind: CameraKind, playbackDirectory: URL? = nil) async {
-        guard !isConnecting else { return }
+        guard canChangeSource else { return }
         isConnecting = true
         await teardownCamera()
         sourceKind = kind
@@ -810,8 +914,11 @@ final class AppModel: ObservableObject {
         case .nikon:
             let cam = NikonCamera()
             cam.setLiveStretch(liveStretch)
+            cam.setManualLens(manualLens)
+            let cameraID = cam.id
             cam.onSessionLost = { [weak self] reason in
                 Task { @MainActor in
+                    guard self?.camera?.id == cameraID else { return }
                     self?.handleSessionLost(reason)
                 }
             }
@@ -823,9 +930,10 @@ final class AppModel: ObservableObject {
             device = cam
         }
         camera = device
+        let deviceID = device.id
         device.onStatusChange = { [weak self] status in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.camera?.id == deviceID else { return }
                 // The reconnect loop owns the status text while it runs.
                 if self.reconnectTask != nil, !status.state.isConnected { return }
                 if case .recovered = self.status.state, case .connected = status.state {
@@ -841,6 +949,12 @@ final class AppModel: ObservableObject {
         do {
             try await device.connect()
             status = device.status
+            if kind == .nikon && !status.capabilities.contains(.apertureControl) && !manualLens {
+                plan.usesManualLens = true
+                plan.aperture = nil
+                appendLog(L10n.text("未读到电子光圈，已启用手动镜头"))
+            }
+            if manualLens && status.capabilities.contains(.liveView) { setLiveAssist(true) }
             appendLog(L10n.text("已连接 %@（%@）", device.status.model, kind.displayName))
             updateActivity()
             refreshLiveLoop()
@@ -886,17 +1000,20 @@ final class AppModel: ObservableObject {
         stacker = nil
         stackImage = nil
         stack = StackUIState()
-        sessionStore.endSession()
-        sessionInfo = nil
-        sessionFrameCount = 0
-        sidecarByFrameID.removeAll()
+        endRecordingSession()
+        resetStack()
         cameraScreenOff = false
         status = CameraStatus(state: .disconnected, model: "—", capabilities: [])
         updateActivity()
     }
 
     func disconnect() {
-        Task { await teardownCamera() }
+        guard canChangeSource else { return }
+        isConnecting = true
+        Task {
+            await teardownCamera()
+            isConnecting = false
+        }
     }
 
     func choosePlaybackDirectory() {
@@ -937,15 +1054,16 @@ final class AppModel: ObservableObject {
     }
 
     var canUseFindStarMode: Bool {
-        guard status.state.isConnected, sourceKind != .playback else { return false }
-        return !isRunning && !focus.isRunning && !darkCollecting && !isSingleShot
-            && !groupRunning && !autoExposure.isRunning && !finderTestRunning
+        canBeginCapture && sourceKind != .playback && status.capabilities.contains(.liveView)
+    }
+
+    var canToggleFinder: Bool {
+        findStarMode ? (!finderChanging && !finderTestRunning && !focus.isRunning) : canUseFindStarMode
     }
 
     var canFocusBrightestStar: Bool {
-        findStarMode && status.state.isConnected
-            && status.capabilities.contains(.manualFocusDrive)
-            && liveBrightestStar != nil && !focus.isRunning && !finderTestRunning
+        findStarMode && status.state.isConnected && supportsFocusDrive &&
+            liveBrightestStar != nil && !focus.isRunning && !finderTestRunning && !finderChanging
     }
 
     func toggleFindStarMode() {
@@ -977,7 +1095,9 @@ final class AppModel: ObservableObject {
         findStarStatus = .searching
         var boosted = plan.settings
         boosted.iso = 12800
+        finderChanging = true
         Task {
+            defer { finderChanging = false }
             do {
                 try await camera.apply(boosted)
                 appendLog(L10n.text("找星模式：临时 ISO 12800"), level: .info)
@@ -985,6 +1105,7 @@ final class AppModel: ObservableObject {
             } catch {
                 findStarStatus = .detail(L10n.text("设置 ISO 失败：%@", error))
                 appendLog(L10n.text("找星模式设置失败：%@", error), level: .error)
+                finderChanging = false
                 exitFindStarMode()
             }
         }
@@ -992,6 +1113,7 @@ final class AppModel: ObservableObject {
 
     func exitFindStarMode() {
         guard findStarMode else { return }
+        if status.state.isConnected && (finderChanging || finderTestRunning || focus.isRunning) { return }
         findStarMode = false
         findStarStatus = .idle
         findStarFocusMessage = ""
@@ -1005,7 +1127,9 @@ final class AppModel: ObservableObject {
             pendingRestore = saved
             return
         }
+        finderChanging = true
         Task {
+            defer { finderChanging = false }
             do {
                 try await camera.apply(saved)
                 appendLog(L10n.text("找星模式退出，已恢复拍摄设置"), level: .info)
@@ -1068,9 +1192,9 @@ final class AppModel: ObservableObject {
                 let result = await FocusSearcher().run(
                     probe: probe,
                     config: config,
-                    onSample: { sample in
+                    onSample: { [weak self] sample in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.focus.isRunning else { return }
                             self.focus.samples.append(sample)
                             self.focus.currentFWHM = sample.measurement.medianFWHM
                             self.focus.message = String(format: L10n.text("步数 %+d，FWHM %.2f"),
@@ -1123,9 +1247,11 @@ final class AppModel: ObservableObject {
                     copy.y = star.y / Double(small.height)
                     return copy
                 }
-                fwhm = StarDetector.measureFast(
-                    in: luma,
-                    region: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)).medianFWHM
+                let center = StarDetector.measureFast(
+                    in: luma, region: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6))
+                if center.starCount > 0 && center.medianFWHM.isFinite && center.medianFWHM > 0 {
+                    fwhm = center.medianFWHM
+                }
                 histogram = AppModel.histogram(of: small, bins: 48)
                 let stride = max(1, luma.pixels.count / 60_000)
                 let threshold = luma.maxValue * 0.98
@@ -1139,7 +1265,7 @@ final class AppModel: ObservableObject {
                 }
                 clip = sampled > 0 ? Double(clipped) / Double(sampled) : 0
             }
-            await MainActor.run {
+            await MainActor.run { [stars, fwhm, histogram, clip] in
                 if self.liveAssistEnabled || self.findStarMode {
                     self.liveStars = stars
                     self.liveBrightestStar = stars.max { $0.peak < $1.peak }
@@ -1156,7 +1282,7 @@ final class AppModel: ObservableObject {
     /// When LiveView stays starless in find mode, fall back to one short JPEG
     /// exposure. It is decoded, stretched and discarded; no session record.
     private func considerFinderTestFrame(stars: [DetectedStar]) {
-        guard findStarMode, !finderTestRunning else { return }
+        guard findStarMode, !finderTestRunning, !finderChanging, !focus.isRunning else { return }
         if stars.isEmpty {
             finderZeroFrames += 1
             findStarStatus = .stars(0, testFrame: false)
@@ -1479,8 +1605,11 @@ final class AppModel: ObservableObject {
             showToast(L10n.text("先退出找星模式"), kind: .warning)
             return
         }
-        guard let camera, runner == nil, !groupRunning, !focus.isRunning else { return }
+        guard let camera, canBeginCapture else { return }
         beginSessionForNewRun()
+        guard sessionInfo != nil else { return }
+        stopping = false
+        refocusPending = false
         groupModeActive = false
         groupTotals = GroupTotals()
         qualityEngines.removeAll()
@@ -1488,12 +1617,7 @@ final class AppModel: ObservableObject {
         qualityTimeline.removeAll()
         stackedIDs.removeAll()
         userPinnedSelection = false
-        let stackMode = stack.mode
-        stack = StackUIState(enabled: stack.enabled)
-        stack.mode = stackMode
-        stacker = nil
-        trailStacker = nil
-        stackImage = nil
+        resetStack()
         let id = UUID()
         currentRunID = id
         suppressLive = false
@@ -1514,6 +1638,7 @@ final class AppModel: ObservableObject {
             if self.currentRunID == id {
                 self.runner = nil
                 self.runnerTask = nil
+                self.stopping = false
                 self.suppressLive = false
                 self.liveFrozen = false
                 self.refreshLiveLoop()
@@ -1522,22 +1647,37 @@ final class AppModel: ObservableObject {
     }
 
     func pauseSequence() {
+        refocusPending = false
         guard let runner else { return }
         Task { await runner.pause() }
     }
 
     func resumeSequence() {
-        guard let runner else { return }
-        Task { await runner.resume() }
+        guard let runner, isPaused, canToggleSequence else { return }
+        let updated = groupRunning ? nil : plan
+        Task {
+            if let updated {
+                if !(await runner.resume(updating: updated)) {
+                    showToast(L10n.text("拍摄计划无效，请检查参数"), kind: .warning)
+                }
+            } else {
+                await runner.resume()
+            }
+        }
     }
 
     func stopSequence() {
+        guard isRunning else { return }
+        stopping = true
+        refocusPending = false
+        if refocusInProgress { focusCancel.set() }
         if groupRunning { groupStopRequested = true }
         guard let runner else { return }
         Task { await runner.stop() }
     }
 
     func toggleStartPause() {
+        guard canToggleSequence else { return }
         if isRunning {
             if isPaused { resumeSequence() } else { pauseSequence() }
         } else {
@@ -1549,6 +1689,15 @@ final class AppModel: ObservableObject {
         switch event {
         case .progress(let progress):
             self.progress = progress
+            if progress.phase == .paused && !stopping {
+                suppressLive = false
+                liveFrozen = false
+                if refocusPending {
+                    refocusPending = false
+                    beginFocus(automatic: true)
+                }
+                if !refocusInProgress { refreshLiveLoop() }
+            }
             if progress.phase == .exposing, !self.suppressLive {
                 self.suppressLive = true
                 self.liveFrozen = true
@@ -1562,11 +1711,12 @@ final class AppModel: ObservableObject {
                 annotated.qualityGroup = group.name
             }
             addRecord(annotated, role: .light)
-            enqueueAnalysis(annotated)
         case .failed(let index, let message):
             appendLog(L10n.text("第 %@ 张失败：%@", index + 1, message), level: .error)
         case .finished(let progress):
             self.progress = progress
+            refocusPending = false
+            if progress.phase == .failed { showToast(progress.message, kind: .error) }
             appendLog(L10n.text("计划结束：%@", progress.message), level: progress.phase == .failed ? .error : .info)
             presetStore.saveLastPlan(plan)
         }
@@ -1577,8 +1727,9 @@ final class AppModel: ObservableObject {
             showToast(L10n.text("先退出找星模式"), kind: .warning)
             return
         }
-        guard let camera, !isSingleShot, !isRunning, !darkCollecting, !focus.isRunning else { return }
+        guard let camera, canBeginCapture else { return }
         ensureSession()
+        guard sessionInfo != nil else { return }
         isSingleShot = true
         let settings = plan.settings
         Task {
@@ -1588,353 +1739,11 @@ final class AppModel: ObservableObject {
                 sequenceCounter += 1
                 let record = try await camera.capture(sequence: sequenceCounter)
                 addRecord(record, role: .trial)
-                enqueueAnalysis(record)
                 appendLog(L10n.text("试拍完成：%@", record.displayName))
             } catch {
                 appendLog(L10n.text("试拍失败：%@", error), level: .error)
                 showToast(L10n.text("试拍失败：%@", error), kind: .error)
             }
-        }
-    }
-
-    // MARK: - Records & analysis
-
-    private func addRecord(_ record: ImageRecord, role: SessionRole = .light) {
-        records.append(record)
-        sequenceCounter = max(sequenceCounter, record.sequence)
-        if !userPinnedSelection { selectedID = record.id }
-        pruneLuma()
-        persistFrame(record, role: role)
-        if monitorMode == .last { refreshAnalysisView() }
-    }
-
-    private func pruneLuma() {
-        guard records.count > 14 else { return }
-        for index in 0..<(records.count - 14) {
-            records[index].analysisLuma = nil
-        }
-    }
-
-    private func enqueueAnalysis(_ record: ImageRecord) {
-        let prior = analysisChain
-        let library = darkLibrary
-        let darkEnabled = self.darkEnabled
-        analysisChain = Task.detached(priority: .utility) { [weak self] in
-            await prior?.value
-            guard let self else { return }
-            var updated = record
-            var luma = updated.analysisLuma
-            if luma == nil, let url = updated.fileURL {
-                luma = ImageLoader.luma(url: url, maxWidth: 2200)
-                updated.analysisLuma = luma
-                if updated.preview == nil {
-                    updated.preview = ImageLoader.preview(url: url, maxWidth: 1800)
-                }
-            }
-            if updated.metrics == nil, let luma {
-                var working = luma
-                if darkEnabled,
-                   let meta = library.match(iso: record.settings.iso,
-                                            exposureSeconds: record.settings.exposureSeconds,
-                                            source: record.source,
-                                            width: luma.width, height: luma.height),
-                   let master = library.load(meta: meta) {
-                    working = DarkSubtraction.subtract(master, from: luma)
-                    updated.darkApplied = Self.darkLabel(meta)
-                    updated.preview = working.downsampled(maxWidth: 1200).displayImage()
-                    updated.thumbnail = working.downsampledMax(maxWidth: 140).displayImage()
-                }
-                updated.analysisLuma = working
-                updated.metrics = FrameAnalyzer.metrics(working)
-            }
-            if updated.thumbnail == nil, let luma = updated.analysisLuma {
-                updated.thumbnail = luma.downsampledMax(maxWidth: 140).displayImage()
-            }
-            await MainActor.run {
-                self.finishAnalysis(updated)
-            }
-        }
-    }
-
-    nonisolated private static func darkLabel(_ meta: MasterDarkMeta) -> String {
-        String(format: L10n.text("暗场 ISO %d / %@ / %d 帧"), meta.iso,
-               CapturePlan.formatDuration(meta.exposureSeconds), meta.frameCount)
-    }
-
-    private func finishAnalysis(_ record: ImageRecord) {
-        guard let index = records.firstIndex(where: { $0.id == record.id }) else { return }
-        records[index].metrics = record.metrics
-        if record.darkApplied != nil {
-            // Dark-corrected preview replaces the raw filmstrip image.
-            records[index].preview = record.preview ?? records[index].preview
-            records[index].thumbnail = record.thumbnail ?? records[index].thumbnail
-        } else {
-            records[index].preview = records[index].preview ?? record.preview
-            records[index].thumbnail = records[index].thumbnail ?? record.thumbnail
-        }
-        records[index].analysisLuma = record.analysisLuma ?? records[index].analysisLuma
-        records[index].darkApplied = record.darkApplied ?? records[index].darkApplied
-        if let metrics = record.metrics {
-            let key = record.qualityGroup ?? "default"
-            var engine = qualityEngines[key] ?? QualityEngine()
-            let (verdict, action) = engine.observe(metrics)
-            qualityEngines[key] = engine
-            records[index].verdict = verdict
-            if verdict.isAccepted {
-                quality.qualified += 1
-            }
-            qualityTimeline.append(QualityPoint(sequence: record.sequence,
-                                                fwhm: metrics.medianFWHM,
-                                                background: metrics.background,
-                                                stars: metrics.starCount,
-                                                verdict: verdict))
-            if qualityTimeline.count > 400 { qualityTimeline.removeFirst(qualityTimeline.count - 400) }
-            switch action {
-            case .none:
-                break
-            case .notice(let text):
-                quality.lastAction = text
-                appendLog(text, level: .warning)
-            case .pauseForReview(let text):
-                quality.lastAction = text
-                appendLog(text, level: .warning)
-                if quality.autoPause { pauseSequence() }
-            case .suggestRefocus(let text):
-                quality.lastAction = text
-                appendLog(text, level: .warning)
-                if quality.autoRefocus, canAutoFocus {
-                    runAutoFocus()
-                } else if quality.autoPause {
-                    pauseSequence()
-                    showToast(text + L10n.text("，已暂停"), kind: .warning)
-                }
-            }
-            if let target = quality.qualifiedTarget, quality.qualified >= target {
-                pauseSequence()
-                showToast(L10n.text("合格 %@ 张，已暂停", target), kind: .success)
-                quality.qualifiedTarget = nil
-            }
-        }
-        if selectedID == record.id {
-            refreshAnalysisView()
-        }
-        updateSidecar(for: records[index])
-        stackIfNeeded(records[index])
-    }
-
-    private func stackIfNeeded(_ record: ImageRecord) {
-        guard stack.enabled, !stackedIDs.contains(record.id),
-              let luma = record.analysisLuma else { return }
-        stackedIDs.insert(record.id)
-
-        if stack.mode == .trails {
-            if let trailStacker {
-                let exposure = record.settings.exposureSeconds
-                let timestamp = record.timestamp
-                Task.detached(priority: .utility) { [weak self] in
-                    let update = trailStacker.add(luma, exposureSeconds: exposure,
-                                                  timestamp: timestamp)
-                    await MainActor.run { self?.applyTrailUpdate(update) }
-                }
-            } else {
-                let created = StarTrailStacker(reference: luma,
-                                               referenceExposure: record.settings.exposureSeconds,
-                                               referenceTimestamp: record.timestamp,
-                                               maxWidth: 1000)
-                trailStacker = created
-                stack.accepted = 1
-                stack.totalExposure = record.settings.exposureSeconds
-                stack.lastReason = nil
-                appendLog(L10n.text("星轨参考帧已建立"))
-            }
-            return
-        }
-
-        if let stacker {
-            Task.detached(priority: .utility) { [weak self] in
-                let update = stacker.add(luma)
-                await MainActor.run { self?.applyStackUpdate(update) }
-            }
-        } else {
-            stacker = LiveStacker(reference: luma, maxWidth: 1000)
-            stack.accepted = 1
-            stack.coverage = 1
-            appendLog(L10n.text("叠加参考帧已建立"))
-        }
-    }
-
-    private func applyTrailUpdate(_ update: StarTrailUpdate) {
-        stack.accepted = update.frames
-        stack.rejected = update.rejected
-        stack.totalExposure = update.totalExposure
-        stack.maxGap = update.maxGap
-        stack.gapCount = update.gapCount
-        stack.lastReason = update.reason
-        if let preview = update.preview {
-            stackImage = preview
-        }
-    }
-
-    private func applyStackUpdate(_ update: StackUpdate) {
-        stack.accepted = update.acceptedCount
-        stack.rejected = update.rejectedCount
-        stack.coverage = update.coverage
-        stack.lastReason = update.reason
-        if let shift = update.shift {
-            stack.shiftText = "\(shift.dx), \(shift.dy) px"
-        }
-        if let preview = update.preview {
-            stackImage = preview
-        }
-    }
-
-    // MARK: - Selection & analysis view
-
-    func selectRecord(_ record: ImageRecord) {
-        selectedID = record.id
-        userPinnedSelection = true
-        if monitorMode == .stack { monitorMode = .last }
-        refreshAnalysisView()
-    }
-
-    func setAnalysisCrop(_ mode: AnalysisCropMode) {
-        analysisCrop = mode
-        refreshAnalysisView()
-    }
-
-    func refreshAnalysisView() {
-        guard let record = selectedRecord else {
-            analysisPreview = nil
-            analysisMetrics = nil
-            analysisMeasurement = nil
-            analysisStars = []
-            histogram = []
-            cornerFWHM = [:]
-            analysisNote = ""
-            return
-        }
-        analysisMetrics = record.metrics
-        if let luma = record.analysisLuma {
-            renderAnalysis(from: luma, record: record)
-        } else {
-            analysisPreview = record.preview
-            analysisNote = L10n.text("正在载入 %@…", record.displayName)
-            loadAnalysis(for: record)
-        }
-    }
-
-    private func loadAnalysis(for record: ImageRecord) {
-        guard let url = record.fileURL else { return }
-        let mode = analysisCrop
-        let nativeWidth = record.width
-        let nativeHeight = record.height
-        let library = darkLibrary
-        let darkEnabled = self.darkEnabled
-        Task.detached(priority: .userInitiated) { [weak self] in
-            var luma: LumaImage?
-            var preview: CGImage?
-            if mode == .full {
-                luma = ImageLoader.luma(url: url, maxWidth: 1600)
-                if let raw = luma, darkEnabled,
-                   let meta = library.match(iso: record.settings.iso,
-                                            exposureSeconds: record.settings.exposureSeconds,
-                                            source: record.source,
-                                            width: raw.width, height: raw.height),
-                   let master = library.load(meta: meta) {
-                    luma = DarkSubtraction.subtract(master, from: raw)
-                }
-                preview = ImageLoader.preview(url: url, maxWidth: 1600)
-            } else {
-                let crop = AppModel.nativeCropRect(for: mode,
-                                                   width: nativeWidth,
-                                                   height: nativeHeight)
-                luma = ImageLoader.luma(url: url, maxWidth: nil, crop: crop)
-                preview = ImageLoader.preview(url: url, maxWidth: 1200)
-            }
-            await MainActor.run {
-                guard let self else { return }
-                guard let index = self.records.firstIndex(where: { $0.id == record.id }) else { return }
-                if mode == .full, let luma {
-                    self.records[index].analysisLuma = luma
-                }
-                if self.records[index].preview == nil { self.records[index].preview = preview }
-                if let luma {
-                    self.renderAnalysis(from: luma, record: self.records[index])
-                } else {
-                    self.analysisPreview = self.records[index].preview
-                    self.analysisNote = L10n.text("无法解码该文件的分析数据")
-                }
-            }
-        }
-    }
-
-    private func renderAnalysis(from source: LumaImage, record: ImageRecord) {
-        let mode = analysisCrop
-        switch mode {
-        case .full:
-            let small = source.downsampled(maxWidth: 1400)
-            analysisPreview = small.displayImage()
-            let detection = source.downsampled(maxWidth: 900)
-            analysisStars = StarDetector.detect(in: detection, maxStars: 80)
-                .map { star in
-                    var scaled = star
-                    scaled.x = star.x / Double(detection.width)
-                    scaled.y = star.y / Double(detection.height)
-                    return scaled
-                }
-            analysisNote = L10n.text("全图 %@×%@", source.width, source.height)
-            histogram = AppModel.histogram(of: small, bins: 64)
-        case .center:
-            let rect = AppModel.nativeCropRect(for: .center,
-                                               width: source.width, height: source.height)
-            if let crop = source.cropped(x: Int(rect.minX), y: Int(rect.minY),
-                                         width: Int(rect.width), height: Int(rect.height)) {
-                analysisPreview = crop.displayImage()
-                analysisMeasurement = StarDetector.measure(in: crop)
-                analysisStars = normalized(StarDetector.detect(in: crop, maxStars: 100), in: crop)
-                analysisNote = L10n.text("中心裁切 %@×%@", crop.width, crop.height)
-                histogram = AppModel.histogram(of: crop, bins: 64)
-            }
-        case .hundred:
-            let rect = AppModel.nativeCropRect(for: .hundred,
-                                               width: source.width, height: source.height)
-            if let crop = source.cropped(x: Int(rect.minX), y: Int(rect.minY),
-                                         width: Int(rect.width), height: Int(rect.height)) {
-                analysisPreview = crop.displayImage()
-                analysisMeasurement = StarDetector.measure(in: crop)
-                analysisStars = normalized(StarDetector.detect(in: crop, maxStars: 120), in: crop)
-                analysisNote = L10n.text("1:1 裁切 %@×%@ 像素", crop.width, crop.height)
-                histogram = AppModel.histogram(of: crop, bins: 64)
-            }
-        case .corners:
-            let labels = ["左上", "右上", "左下", "右下"]
-            let rects = AppModel.cornerCrops(width: source.width, height: source.height)
-            var images: [CGImage] = []
-            var metrics: [String: Double] = [:]
-            for (index, rect) in rects.enumerated() {
-                guard let crop = source.cropped(x: Int(rect.minX), y: Int(rect.minY),
-                                                width: Int(rect.width), height: Int(rect.height)) else { continue }
-                if let image = crop.displayImage() { images.append(image) }
-                metrics[labels[index]] = StarDetector.measure(in: crop).medianFWHM
-            }
-            cornerFWHM = metrics
-            analysisPreview = AppModel.mosaic(images)
-            analysisMeasurement = FocusMeasurement(
-                medianFWHM: metrics.values.sorted().dropFirst(metrics.count / 2).first ?? 0,
-                starCount: metrics.count, medianEccentricity: 0)
-            analysisStars = []
-            analysisNote = L10n.text("四角裁切，各 %@px", rects.first.map { Int($0.width) } ?? 0)
-            histogram = AppModel.histogram(of: source.downsampled(maxWidth: 800), bins: 64)
-        }
-        _ = record
-    }
-
-    private func normalized(_ stars: [DetectedStar], in image: LumaImage) -> [DetectedStar] {
-        stars.map { star in
-            var s = star
-            s.x = star.x / Double(image.width)
-            s.y = star.y / Double(image.height)
-            return s
         }
     }
 
@@ -1945,8 +1754,10 @@ final class AppModel: ObservableObject {
     }
 
     func nudgeFocus(direction: FocusDirection, steps: Int) {
-        guard let camera else { return }
+        guard let camera, canNudgeFocus else { return }
+        lensCommandRunning = true
         Task {
+            defer { lensCommandRunning = false }
             do {
                 try await camera.focusDrive(direction: direction, steps: steps)
                 appendLog(L10n.text("手动对焦：%@ %@ 步", direction == .one ? L10n.text("方向 1") : L10n.text("方向 2"), steps))
@@ -1956,28 +1767,46 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func handleRefocusSuggestion(_ text: String) {
+        guard let runner, !stopping, !isPaused, !refocusPending, !refocusInProgress else { return }
+        if quality.autoRefocus && supportsFocusDrive && status.state.isConnected {
+            refocusPending = true
+            Task { await runner.pause() }
+        } else if quality.autoPause {
+            pauseSequence()
+            showToast(text, kind: .warning)
+        }
+    }
+
     func runAutoFocus() {
-        guard !findStarMode else {
-            showToast(L10n.text("退出找星模式后再运行自动对焦"), kind: .warning)
-            return
-        }
-        guard let camera, !focus.isRunning else { return }
-        guard status.capabilities.contains(.manualFocusDrive) else {
-            showToast(L10n.text("当前设备不支持电子对焦"), kind: .warning)
-            return
-        }
+        guard canAutoFocus else { return }
+        beginFocus(automatic: false)
+    }
+
+    private func beginFocus(automatic: Bool) {
+        guard let camera, supportsFocusDrive, status.state.isConnected, !cameraOccupied else { return }
+        if automatic && (!isPaused || stopping || !quality.autoRefocus) { return }
+        refocusInProgress = automatic
+        let sequence = automatic ? runner : nil
         focusCancel.clear()
         focus = FocusUIState(isRunning: true, samples: [], message: L10n.text("准备对焦…"),
                              result: nil, currentFWHM: nil)
-        let savedSettings = plan.settings
-        let focusSettings = ExposureSettings(iso: max(plan.iso, 1600),
-                                             exposureSeconds: 1.0,
-                                             aperture: plan.aperture,
-                                             compression: .jpegFine)
-        let isSimulator = sourceKind == .simulator
+        let savedSettings = (activeGroup?.plan ?? plan).settings
+        var focusSettings = savedSettings
+        focusSettings.iso = max(savedSettings.iso, 1600)
+        focusSettings.exposureSeconds = 1
+        focusSettings.compression = .jpegFine
         focusTask = Task { [weak self] in
             guard let self else { return }
             var startedLive = false
+            let previousSuppression = suppressLive
+            defer {
+                focus.isRunning = false
+                refocusInProgress = false
+                focusTask = nil
+                suppressLive = previousSuppression && isRunning
+                refreshLiveLoop()
+            }
             do {
                 suppressLive = true
                 liveTask?.cancel()
@@ -1988,45 +1817,13 @@ final class AppModel: ObservableObject {
                     startedLive = true
                 }
                 let cancelFlag = focusCancel
-                let probe = ClosureFocusProbe(
-                    measure: {
-                        if isSimulator { try? await Task.sleep(nanoseconds: 40_000_000) }
-                        let center = CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)
-                        if let sim = camera as? SimulatorCamera,
-                           let luma = try? await sim.liveLumaPreview() {
-                            let region = StarDetector.measureFast(in: luma, region: center)
-                            if region.starCount >= 3 { return region }
-                            let whole = StarDetector.measureFast(in: luma)
-                            if whole.starCount >= 3 { return whole }
-                        }
-                        if let frame = try await camera.livePreview(),
-                           let luma = LumaImage.from(cgImage: frame.image) {
-                            let region = StarDetector.measureFast(in: luma, region: center)
-                            if region.starCount >= 3 { return region }
-                            let whole = StarDetector.measureFast(in: luma)
-                            if whole.starCount >= 3 { return whole }
-                        }
-                        let record = try await camera.capture(sequence: -1)
-                        if let luma = record.analysisLuma {
-                            return StarDetector.measureFast(in: luma)
-                        }
-                        if let preview = record.preview,
-                           let luma = LumaImage.from(cgImage: preview) {
-                            return StarDetector.measureFast(in: luma)
-                        }
-                        return FocusMeasurement(medianFWHM: 0, starCount: 0,
-                                                medianEccentricity: 0)
-                    },
-                    move: { signed in
-                        let direction: FocusDirection = signed > 0 ? .one : .two
-                        try await camera.focusDrive(direction: direction, steps: abs(signed))
-                    })
+                let probe = CameraFocusProbe(camera: camera, cancel: cancelFlag)
                 let result = await FocusSearcher().run(
                     probe: probe,
                     config: FocusSearchConfig(),
-                    onSample: { sample in
+                    onSample: { [weak self] sample in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.focus.isRunning else { return }
                             self.focus.samples.append(sample)
                             self.focus.currentFWHM = sample.measurement.medianFWHM
                             self.focus.message = String(format: L10n.text("步数 %+d，FWHM %.2f"),
@@ -2036,61 +1833,66 @@ final class AppModel: ObservableObject {
                     },
                     shouldCancel: { cancelFlag.isSet })
 
-                try? await camera.apply(savedSettings)
                 if startedLive {
                     await camera.stopLiveView()
                     liveViewStarted = false
                 }
-                self.finishFocus(result, camera: camera, settings: savedSettings)
+                try await camera.apply(savedSettings)
+                self.focus.result = result
+                self.focus.message = result.message
+                appendLog(L10n.text("自动对焦：%@", result.message),
+                          level: result.status == .confirmed ? .info : .warning)
+                guard !cancelFlag.isSet, result.status != .cancelled,
+                      result.status != .failed, !stopping else {
+                    if cancelFlag.isSet { self.focus.message = L10n.text("已取消") }
+                    return
+                }
+                ensureSession()
+                guard sessionInfo != nil else { return }
+                if let sequence {
+                    guard let reserved = await sequence.reserveVerificationSequence(),
+                          !cancelFlag.isSet, !stopping else { return }
+                    sequenceCounter = reserved
+                } else {
+                    sequenceCounter += 1
+                }
+                var verified = try await camera.capture(sequence: sequenceCounter)
+                verified.note = (verified.note ?? "") + L10n.text("，对焦验证")
+                addRecord(verified, role: .focusVerify)
+                if let sequence, sequence === runner, result.status == .confirmed,
+                   !stopping, !cancelFlag.isSet, isPaused, status.state.isConnected {
+                    await sequence.resume()
+                }
             } catch {
-                self.focus.isRunning = false
+                try? await camera.apply(savedSettings)
                 self.focus.message = L10n.text("对焦失败：%@", error)
                 self.appendLog(focus.message, level: .error)
-                self.suppressLive = false
-                self.refreshLiveLoop()
             }
         }
     }
 
-    private func finishFocus(_ result: FocusSearchResult, camera: CameraDevice,
-                             settings: ExposureSettings) {
-        focus.isRunning = false
-        focus.result = result
-        focus.message = result.message
-        appendLog(L10n.text("自动对焦：%@", result.message),
-                  level: result.status == .confirmed ? .info : .warning)
-        // Verification capture at the real shooting settings.
-        Task {
-            do {
-                try await camera.apply(settings)
-                sequenceCounter += 1000
-                let record = try await camera.capture(sequence: sequenceCounter)
-                var verified = record
-                verified.note = (record.note ?? "") + L10n.text("，对焦验证")
-                addRecord(verified, role: .focusVerify)
-                enqueueAnalysis(verified)
-            } catch {
-                appendLog(L10n.text("对焦验证拍摄失败：%@", error), level: .warning)
-            }
-            suppressLive = false
-            refreshLiveLoop()
+    nonisolated static func focusMeasurement(for record: ImageRecord) -> FocusMeasurement {
+        let luma = record.analysisLuma
+            ?? record.fileURL.flatMap { ImageLoader.luma(url: $0, maxWidth: 2200) }
+            ?? record.preview.flatMap { LumaImage.from(cgImage: $0) }
+        guard let luma else {
+            return FocusMeasurement(medianFWHM: 0, starCount: 0, medianEccentricity: 0)
         }
+        return StarDetector.measureFast(in: luma)
     }
 
     // MARK: - Focus bracket
 
     func runFocusBracket() {
-        guard let camera, !isRunning, !focusBracketRunning, !findStarMode else { return }
-        guard status.state.isConnected,
-              status.capabilities.contains(.manualFocusDrive) else {
-            showToast(L10n.text("当前设备不支持电子对焦"), kind: .warning)
-            return
-        }
+        guard let camera, canAutoFocus else { return }
+        ensureSession()
+        guard sessionInfo != nil else { return }
         focusBracketRunning = true
         let settings = plan.settings
         Task {
             defer { focusBracketRunning = false }
             var moved = 0
+            var failure: Error?
             do {
                 try await camera.apply(settings)
                 for offset in [-40, 0, 40] {
@@ -2105,17 +1907,27 @@ final class AppModel: ObservableObject {
                     var annotated = record
                     annotated.note = (record.note ?? "") + String(format: L10n.text("，焦点包围 %+d 步"), offset)
                     addRecord(annotated, role: .focusBracket)
-                    enqueueAnalysis(annotated)
                 }
-                if moved != 0 {
-                    let direction: FocusDirection = moved > 0 ? .two : .one
+            } catch {
+                failure = error
+            }
+            if moved != 0 {
+                let direction: FocusDirection = moved > 0 ? .two : .one
+                do {
                     try await camera.focusDrive(direction: direction, steps: abs(moved))
+                } catch {
+                    let message = L10n.text("焦点复位失败，请检查镜头。%@", error)
+                    appendLog(message, level: .error)
+                    showToast(message, kind: .error)
+                    return
                 }
+            }
+            if let failure {
+                appendLog(L10n.text("焦点包围失败：%@", failure), level: .error)
+                showToast(L10n.text("焦点包围失败：%@", failure), kind: .error)
+            } else {
                 appendLog(L10n.text("焦点包围完成：−40 / 0 / +40 步，已回到起始位置"))
                 showToast(L10n.text("焦点包围完成（3 张）"), kind: .success)
-            } catch {
-                appendLog(L10n.text("焦点包围失败：%@", error), level: .error)
-                showToast(L10n.text("焦点包围失败：%@", error), kind: .error)
             }
         }
     }
@@ -2131,7 +1943,8 @@ final class AppModel: ObservableObject {
     }
 
     func runApertureTrial() {
-        guard let camera, !isTrialRunning else { return }
+        guard let camera, canBeginCapture, !manualLens,
+              status.capabilities.contains(.apertureControl) else { return }
         let base = plan.aperture ?? 2.8
         let apertures = [base, min(22, base * 1.4), min(22, base * 2.0)]
         runTrial(candidates: apertures.map { (String(format: "f/%.1f", $0), plan.exposureSeconds, $0) },
@@ -2143,18 +1956,19 @@ final class AppModel: ObservableObject {
             showToast(L10n.text("先退出找星模式"), kind: .warning)
             return
         }
+        guard canBeginCapture else { return }
+        ensureSession()
+        guard sessionInfo != nil else { return }
         isTrialRunning = true
         trialCandidates = []
-        ensureSession()
         let original = plan.settings
         Task {
             defer { isTrialRunning = false }
             for (label, exposure, aperture) in candidates {
                 do {
-                    let settings = ExposureSettings(iso: original.iso,
-                                                    exposureSeconds: exposure,
-                                                    aperture: aperture,
-                                                    compression: original.compression)
+                    var settings = original
+                    settings.exposureSeconds = exposure
+                    settings.aperture = aperture
                     try await camera.apply(settings)
                     sequenceCounter += 1
                     let record = try await camera.capture(sequence: sequenceCounter)
@@ -2223,17 +2037,18 @@ final class AppModel: ObservableObject {
         meteorScanning = true
         meteorCandidates = []
         let luma = record.analysisLuma
-        let url = record.fileURL
+        let url = record.fileURL ?? simulatorFiles[record.id]
         Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
             var image = luma
             if image == nil, let url {
                 image = ImageLoader.luma(url: url, maxWidth: 2600)
             }
             let found = image.map { MeteorDetector.detect(in: $0) } ?? []
             await MainActor.run {
-                guard let self else { return }
-                self.meteorCandidates = found
                 self.meteorScanning = false
+                guard self.selectedRecord?.id == record.id else { return }
+                self.meteorCandidates = found
                 self.appendLog(L10n.text("发现 %@ 条疑似流星轨迹，可在照片中查看", found.count),
                                level: found.isEmpty ? .info : .warning)
             }
@@ -2267,8 +2082,9 @@ final class AppModel: ObservableObject {
     }
 
     func adoptTrial(_ candidate: TrialCandidate) {
+        guard canEditPlan else { return }
         plan.exposureSeconds = candidate.exposureSeconds
-        if let aperture = candidate.aperture { plan.aperture = aperture }
+        if !manualLens, let aperture = candidate.aperture { plan.aperture = aperture }
         presetStore.saveLastPlan(plan)
         appendLog(L10n.text("采用试拍参数：%@", candidate.label), level: .info)
         showToast(L10n.text("已采用 %@", candidate.label), kind: .success)
@@ -2296,13 +2112,14 @@ final class AppModel: ObservableObject {
     }
 
     func loadGroupPlan(_ group: ShootGroup) {
-        plan = group.plan
+        guard canEditPlan else { return }
+        plan = effectivePlan(group.plan)
         presetName = group.displayName
         appendLog(L10n.text("载入分组计划：%@", group.displayName))
     }
 
     func groupSummary(_ group: ShootGroup) -> String {
-        let p = group.plan
+        let p = effectivePlan(group.plan)
         var parts: [String] = []
         let countText: String
         switch p.end {
@@ -2316,20 +2133,29 @@ final class AppModel: ObservableObject {
         if let aperture = p.aperture {
             parts.append(String(format: "f/%.1f", aperture))
         }
-        if group.focusOffsetSteps != 0 {
+        if !p.usesManualLens && group.focusOffsetSteps != 0 {
             parts.append(String(format: L10n.text("对焦 %+d"), group.focusOffsetSteps))
         }
         return parts.joined(separator: "   ")
     }
 
     func startGroupShoot() {
-        guard let camera, !isRunning, !findStarMode else { return }
-        let runnable = groups.filter { $0.enabled }
+        guard let camera, canBeginCapture else { return }
+        let runnable = groups.filter { $0.enabled }.map { group -> ShootGroup in
+            var copy = group
+            copy.plan = effectivePlan(group.plan)
+            if copy.plan.usesManualLens || !supportsFocusDrive { copy.focusOffsetSteps = 0 }
+            return copy
+        }
         guard !runnable.isEmpty else {
             showToast(L10n.text("没有启用的分组"), kind: .warning)
             return
         }
         beginSessionForNewRun()
+        guard sessionInfo != nil else { return }
+        resetStack()
+        refocusPending = false
+        stopping = false
         groupRunning = true
         groupModeActive = true
         groupStopRequested = false
@@ -2357,6 +2183,7 @@ final class AppModel: ObservableObject {
                     self.progress.message = L10n.text("下一组：%@", group.displayName)
                 }
                 self.activeGroup = group
+                (camera as? NikonCamera)?.setManualLens(group.plan.usesManualLens)
                 self.activeGroupIndex = self.groups.firstIndex(where: { $0.id == group.id })
                 self.qualityEngines[group.name] = QualityEngine()
                 self.quality.lastAction = ""
@@ -2369,10 +2196,17 @@ final class AppModel: ObservableObject {
                                                     steps: abs(group.focusOffsetSteps))
                         netFocus += group.focusOffsetSteps
                     } catch {
-                        self.appendLog(L10n.text("分组对焦失败：%@", error), level: .warning)
+                        let message = L10n.text("分组对焦失败：%@", error)
+                        self.progress.phase = .failed
+                        self.progress.message = message
+                        self.progress.lastError = message
+                        self.appendLog(message, level: .error)
+                        self.showToast(message, kind: .error)
+                        break
                     }
                 }
 
+                guard !self.groupStopRequested && self.currentRunID == runID else { break }
                 let sequenceStart = (self.records.map { $0.sequence }.max() ?? -1) + 1
                 let runner = SequenceRunner(camera: camera, plan: group.plan,
                                             sequenceStart: sequenceStart)
@@ -2383,12 +2217,20 @@ final class AppModel: ObservableObject {
                     if self.currentRunID != runID { break }
                     self.handle(event)
                 }
-                if self.groupStopRequested { break }
+                self.runner = nil
+                if self.groupStopRequested || self.progress.phase == .failed { break }
             }
 
+            (camera as? NikonCamera)?.setManualLens(self.manualLens)
             if netFocus != 0 {
                 let direction: FocusDirection = netFocus > 0 ? .two : .one
-                try? await camera.focusDrive(direction: direction, steps: abs(netFocus))
+                do {
+                    try await camera.focusDrive(direction: direction, steps: abs(netFocus))
+                } catch {
+                    let message = L10n.text("焦点复位失败，请检查镜头。%@", error)
+                    self.appendLog(message, level: .warning)
+                    self.showToast(message, kind: .warning)
+                }
             }
 
             self.groupTotals.exposed += self.progress.exposed
@@ -2396,6 +2238,9 @@ final class AppModel: ObservableObject {
             self.groupTotals.failed += self.progress.failed
             self.runner = nil
             self.groupRunning = false
+            if self.groupStopRequested { self.progress.phase = .stopped }
+            self.stopping = false
+            self.groupTask = nil
             self.activeGroup = nil
             self.activeGroupIndex = nil
             self.suppressLive = false
@@ -2411,11 +2256,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - Star-field auto exposure
 
-    var canRunAutoExposure: Bool {
-        status.state.isConnected && !isRunning && !darkCollecting && !isSingleShot
-            && !focus.isRunning && !isTrialRunning && !focusBracketRunning
-            && !autoExposure.isRunning && !findStarMode
+    var needsManualMetadata: Bool {
+        manualLens && (plan.aperture == nil || plan.focalLengthMM == nil)
     }
+
+    var canRunAutoExposure: Bool { canBeginCapture && !needsManualMetadata }
 
     func runAutoExposure() {
         guard let camera, canRunAutoExposure else {
@@ -2438,6 +2283,7 @@ final class AppModel: ObservableObject {
             let probe: @Sendable (ExposureSettings) async throws -> AutoExposureSample = { settings in
                 if cancel.isSet { throw CameraError.unsupported(L10n.text("已取消")) }
                 try await camera.apply(settings)
+                if cancel.isSet { throw CancellationError() }
                 let record = try await camera.capture(sequence: box.nextSequence())
                 if box.focalLength == nil, let url = record.fileURL,
                    let metadata = ImageLoader.metadata(url: url),
@@ -2456,6 +2302,7 @@ final class AppModel: ObservableObject {
             let result = await runner.run(
                 initial: initial,
                 focalLengthMM: box.focalLength,
+                updatedFocalLength: { box.focalLength },
                 probe: probe,
                 onStep: { sample in
                     await MainActor.run {
@@ -2469,7 +2316,15 @@ final class AppModel: ObservableObject {
                             sample.metrics.medianEccentricity)
                     }
                 })
-            await MainActor.run {
+            if cancel.isSet || !result.status.isRecommended {
+                try? await camera.apply(initial)
+            }
+            if cancel.isSet {
+                autoExposure.isRunning = false
+                autoExposure.message = L10n.text("已取消")
+                suppressLive = false
+                refreshLiveLoop()
+            } else {
                 self.finishAutoExposure(result, focalLength: box.focalLength)
             }
         }
@@ -2493,9 +2348,7 @@ final class AppModel: ObservableObject {
             appendLog(L10n.text("自动曝光已写回：%@", result.message))
             showToast(L10n.text("自动曝光：ISO %@ / %@", plan.iso, CapturePlan.formatDuration(plan.exposureSeconds)),
                       kind: .success)
-            if let camera {
-                Task { try? await camera.apply(result.settings) }
-            }
+
         } else {
             appendLog(L10n.text("自动曝光未确认：%@", result.status.displayText), level: .warning)
             showToast(L10n.text("自动曝光未确认：%@", result.status.displayText), kind: .warning)
@@ -2506,12 +2359,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - Dark calibration
 
-    var canCollectDarks: Bool {
-        status.state.isConnected && sourceKind != .playback
-            && !isRunning && !darkCollecting && !isSingleShot
-            && !focus.isRunning && !isTrialRunning && !focusBracketRunning
-            && !findStarMode
-    }
+    var canCollectDarks: Bool { canBeginCapture && sourceKind != .playback }
 
     var darkSummary: String {
         guard let meta = darkMetas.first else { return L10n.text("尚未采集") }
@@ -2524,10 +2372,8 @@ final class AppModel: ObservableObject {
             showToast(L10n.text("当前状态不能采集暗场"), kind: .warning)
             return
         }
-        let settings = ExposureSettings(iso: plan.iso,
-                                        exposureSeconds: plan.exposureSeconds,
-                                        aperture: plan.aperture,
-                                        compression: .raw)
+        var settings = plan.settings
+        settings.compression = .raw
         let target = max(1, min(32, darkTarget))
         let source = imageSourceForSession
         let runID = UUID()
@@ -2566,7 +2412,7 @@ final class AppModel: ObservableObject {
                 }
                 // Median/MAD over a full frame is O(n log n); keep it off the
                 // main actor together with the master write.
-                let saved = try await Task.detached(priority: .userInitiated) {
+                let saved = try await Task.detached(priority: .userInitiated) { [settings] in
                     guard let master = accumulator.build(settings: settings, source: source) else {
                         throw CameraError.captureFailed(L10n.text("暗场累加失败"))
                     }
@@ -2639,7 +2485,7 @@ final class AppModel: ObservableObject {
     // MARK: - Camera screen
 
     var canControlCameraScreen: Bool {
-        status.state.isConnected && status.capabilities.contains(.monitorControl)
+        canBeginCapture && status.capabilities.contains(.monitorControl)
     }
 
     func setCameraScreen(off: Bool) {
@@ -2647,7 +2493,9 @@ final class AppModel: ObservableObject {
             showToast(L10n.text("当前设备不支持关屏控制"), kind: .warning)
             return
         }
+        lensCommandRunning = true
         Task {
+            defer { lensCommandRunning = false }
             do {
                 try await camera.setScreen(on: !off)
                 cameraScreenOff = off
@@ -2658,254 +2506,6 @@ final class AppModel: ObservableObject {
                 showToast(L10n.text("相机屏控制失败：%@", error), kind: .error)
             }
         }
-    }
-
-    // MARK: - Session
-
-    var canExportStack: Bool {
-        guard sessionInfo != nil else { return false }
-        if stack.mode == .trails { return trailStacker != nil }
-        return stacker != nil
-    }
-
-    var canStackSession: Bool {
-        sessionInfo != nil && sessionFrameCount >= 2 && !sessionStack.isRunning
-            && !isRunning && !darkCollecting && !autoExposure.isRunning
-    }
-
-    private func beginSessionForNewRun() {
-        do {
-            let info = try sessionStore.beginSession()
-            sessionInfo = info
-            sidecarByFrameID.removeAll()
-            sessionFrameCount = 0
-            appendLog(L10n.text("会话目录：%@", info.directory.path))
-        } catch {
-            sessionInfo = nil
-            sidecarByFrameID.removeAll()
-            sessionFrameCount = 0
-            appendLog(L10n.text("会话目录创建失败：%@", error), level: .error)
-            showToast(L10n.text("会话目录创建失败，照片不会写入会话"), kind: .error)
-        }
-    }
-
-    private func ensureSession() {
-        if sessionInfo == nil { beginSessionForNewRun() }
-    }
-
-    private func persistFrame(_ record: ImageRecord, role: SessionRole) {
-        guard let session = sessionInfo else { return }
-        var sidecar = FrameSidecar(frameID: record.id,
-                                   sessionID: session.id,
-                                   sequence: record.sequence,
-                                   timestamp: record.timestamp,
-                                   role: role,
-                                   source: record.source,
-                                   originalPath: record.fileURL?.path,
-                                   settings: record.settings,
-                                   width: record.width,
-                                   height: record.height,
-                                   metrics: record.metrics.map { MetricsSnapshot($0) },
-                                   verdict: record.verdict.map { VerdictSnapshot($0) },
-                                   qualityGroup: record.qualityGroup,
-                                   note: record.note,
-                                   darkApplied: record.darkApplied != nil)
-        let luma = record.analysisLuma
-        let isSimulator = record.source == .simulator
-        let store = sessionStore
-        let frameID = record.id
-        sidecarByFrameID[record.id] = sidecar
-        enqueueSessionWrite { [weak self] in
-            let written: FrameSidecar
-            if isSimulator, let luma {
-                written = try store.writeTIFFFrame(luma, sidecar: sidecar)
-            } else {
-                try store.writeSidecar(sidecar)
-                written = sidecar
-            }
-            await MainActor.run {
-                guard let self else { return }
-                self.sidecarByFrameID[frameID] = written
-                self.sessionFrameCount += 1
-            }
-        }
-    }
-
-    private func updateSidecar(for record: ImageRecord) {
-        guard var sidecar = sidecarByFrameID[record.id] else { return }
-        sidecar.metrics = record.metrics.map { MetricsSnapshot($0) }
-        sidecar.verdict = record.verdict.map { VerdictSnapshot($0) }
-        sidecar.qualityGroup = record.qualityGroup
-        sidecar.note = record.note
-        sidecar.darkApplied = record.darkApplied != nil
-        sidecar.width = record.width
-        sidecar.height = record.height
-        sidecarByFrameID[record.id] = sidecar
-        let store = sessionStore
-        enqueueSessionWrite {
-            try store.writeSidecar(sidecar)
-        }
-    }
-
-    private func enqueueSessionWrite(_ operation: @escaping @Sendable () async throws -> Void) {
-        let prior = sessionWriteChain
-        sessionWriteChain = Task.detached(priority: .utility) { [weak self] in
-            await prior?.value
-            do {
-                try await operation()
-            } catch {
-                await MainActor.run {
-                    self?.appendLog(L10n.text("会话写入失败：%@", error), level: .warning)
-                }
-            }
-        }
-    }
-
-    func exportStackImage() {
-        guard sessionInfo != nil else {
-            showToast(L10n.text("先开始一次拍摄"), kind: .warning)
-            return
-        }
-        let image: LumaImage?
-        if stack.mode == .trails {
-            image = trailStacker?.current()
-        } else {
-            image = stacker?.currentMean()
-        }
-        guard let image else {
-            showToast(L10n.text("还没有可导出的叠加图"), kind: .warning)
-            return
-        }
-        let name = stack.mode == .trails ? "stack-trails" : "stack-mean"
-        let isTrails = stack.mode == .trails
-        let store = sessionStore
-        enqueueSessionWrite { [weak self] in
-            let urls = try store.exportStack(image, name: name)
-            await MainActor.run {
-                guard let self else { return }
-                self.sessionLastExport = urls.tiff
-                self.appendLog(L10n.text("已导出%@：%@", isTrails ? L10n.text("星轨") : L10n.text("叠加"), urls.tiff.lastPathComponent))
-                self.showToast(L10n.text("已导出 %@", urls.tiff.lastPathComponent), kind: .success)
-            }
-        }
-    }
-
-    func exportSessionReport() {
-        guard sessionInfo != nil else {
-            showToast(L10n.text("先开始一次拍摄"), kind: .warning)
-            return
-        }
-        let store = sessionStore
-        enqueueSessionWrite { [weak self] in
-            let urls = try store.writeReport()
-            await MainActor.run {
-                guard let self else { return }
-                self.sessionLastExport = urls.json
-                self.appendLog(L10n.text("会话报告：%@", urls.json.lastPathComponent))
-                self.showToast(L10n.text("报告已写入会话目录"), kind: .success)
-            }
-        }
-    }
-
-    func revealSession() {
-        guard let directory = sessionInfo?.directory else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([directory])
-    }
-
-    /// Star-align every light frame in the current session, average them, and
-    /// export the result as auto-stack.tif/png.
-    func stackSession() {
-        guard let session = sessionInfo else {
-            showToast(L10n.text("先开始一次拍摄"), kind: .warning)
-            return
-        }
-        guard canStackSession else { return }
-        let store = sessionStore
-        let directory = session.directory
-        let library = darkLibrary
-        let darkEnabled = self.darkEnabled
-        sessionStack = SessionStackUIState(isRunning: true, processed: 0, total: 0,
-                                           message: L10n.text("读取会话…"))
-        appendLog(L10n.text("自动叠加：读取会话 %@", session.name))
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let frames = store.frames(in: directory).filter { $0.role == .light }
-            guard frames.count >= 2 else {
-                await MainActor.run {
-                    self?.finishStack(error: L10n.text("会话里的亮场帧太少（%@）", frames.count))
-                }
-                return
-            }
-            await MainActor.run {
-                self?.sessionStack.total = frames.count
-                self?.sessionStack.message = L10n.text("解码 0/%@", frames.count)
-            }
-            let stacker = SessionStacker(maxWidth: 2_000)
-            var processed = 0
-            var decodeFailures = 0
-            for sidecar in frames {
-                let url: URL?
-                if let name = sidecar.fileName {
-                    url = directory.appendingPathComponent(name)
-                } else if let path = sidecar.originalPath {
-                    url = URL(fileURLWithPath: path)
-                } else {
-                    url = nil
-                }
-                if let url, var luma = ImageLoader.luma(url: url, maxWidth: 2_000) {
-                    if darkEnabled,
-                       let meta = library.match(iso: sidecar.settings.iso,
-                                                exposureSeconds: sidecar.settings.exposureSeconds,
-                                                source: sidecar.source,
-                                                width: luma.width, height: luma.height),
-                       let master = library.load(meta: meta) {
-                        luma = DarkSubtraction.subtract(master, from: luma)
-                    }
-                    stacker.add(luma)
-                } else {
-                    decodeFailures += 1
-                }
-                processed += 1
-                await MainActor.run {
-                    self?.sessionStack.processed = processed
-                    self?.sessionStack.message = L10n.text("解码 %@/%@", processed, frames.count)
-                }
-            }
-            guard let result = stacker.result() else {
-                await MainActor.run { self?.finishStack(error: L10n.text("没有可叠加的帧")) }
-                return
-            }
-            do {
-                let urls = try store.exportStack(result.image, name: "auto-stack")
-                await MainActor.run {
-                    guard let self else { return }
-                    self.sessionStack.isRunning = false
-                    self.sessionStack.summary = result.summary
-                    self.sessionStack.exportURL = urls.tiff
-                    var message = String(format: L10n.text("叠加 %d 张，拒绝 %d 张，覆盖 %.0f%%"),
-                                         result.summary.accepted,
-                                         result.summary.rejected,
-                                         result.summary.coverage * 100)
-                    if decodeFailures > 0 {
-                        message += L10n.text("，解码失败 %@", decodeFailures)
-                    }
-                    if !result.summary.reasonText.isEmpty {
-                        message += L10n.text("（%@）", result.summary.reasonText)
-                    }
-                    self.sessionStack.message = message
-                    self.appendLog(L10n.text("自动叠加：%@", message))
-                    self.showToast(L10n.text("已导出 %@", urls.tiff.lastPathComponent), kind: .success)
-                }
-            } catch {
-                await MainActor.run { self?.finishStack(error: L10n.text("导出失败：%@", error)) }
-            }
-        }
-    }
-
-    private func finishStack(error: String) {
-        sessionStack.isRunning = false
-        sessionStack.message = error
-        appendLog(L10n.text("自动叠加失败：%@", error), level: .warning)
-        showToast(L10n.text("自动叠加失败：%@", error), kind: .warning)
     }
 
     // MARK: - Presets
@@ -2921,7 +2521,12 @@ final class AppModel: ObservableObject {
     }
 
     func loadPreset(_ preset: CapturePreset) {
-        plan = preset.plan
+        guard canEditPlan else { return }
+        // Loading an explicitly saved manual preset is how users switch
+        // between lenses with no electronic ID. An electronic preset may
+        // still change shutter and ISO, but must not take motor control.
+        plan = preset.plan.lensControl == .manual ? preset.plan : effectivePlan(preset.plan)
+        if manualLens && status.capabilities.contains(.liveView) { setLiveAssist(true) }
         presetName = preset.name
         appendLog(L10n.text("载入预设「%@」", preset.name))
     }
@@ -2950,7 +2555,7 @@ final class AppModel: ObservableObject {
     }
 
     func injectSimulatorFault(_ fault: SimulatorFault) {
-        simulator?.faults.append(fault)
+        simulator?.inject(fault)
         appendLog(L10n.text("注入模拟故障"))
     }
 
@@ -2976,10 +2581,7 @@ final class AppModel: ObservableObject {
 
     func toggleStacking(_ enabled: Bool) {
         stack.enabled = enabled
-        stacker = nil
-        trailStacker = nil
-        stackedIDs.removeAll()
-        stackImage = nil
+        resetStack()
         if enabled {
             appendLog(L10n.text("叠加已开启，下一张照片作为参考"))
         } else {

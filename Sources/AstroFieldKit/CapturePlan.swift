@@ -81,12 +81,27 @@ public struct CapturePlan: Codable, Equatable, Sendable {
     public var end: EndMode
     public var policy: MissedSlotPolicy
     public var iso: Int
-    public var aperture: Double?
+    public var aperture: Double? {
+        didSet {
+            // A 0.1.0 fixed-aperture preset has no explicit lensControl. Filling
+            // in the physical f-number must not turn motor control back on.
+            if oldValue == nil && aperture != nil { lensControl = .manual }
+        }
+    }
     public var compression: CompressionChoice
     public var ramp: ExposureRamp?
     /// Lens focal length in millimetres, used by the star-field auto exposure
     /// helper. Read from a trial frame's EXIF when nil.
     public var focalLengthMM: Double?
+    /// Missing in 0.1.0 presets. A fixed aperture (nil) also disables lens commands.
+    public var lensControl: LensControl?
+    public var usesManualLens: Bool {
+        get { lensControl == .manual || aperture == nil }
+        set {
+            if !newValue && aperture == nil { aperture = 2.8 }
+            lensControl = newValue ? .manual : nil
+        }
+    }
 
     public init(start: StartMode = .delay(seconds: 5),
                 exposureSeconds: Double = 10,
@@ -97,7 +112,8 @@ public struct CapturePlan: Codable, Equatable, Sendable {
                 aperture: Double? = 2.8,
                 compression: CompressionChoice = .raw,
                 ramp: ExposureRamp? = nil,
-                focalLengthMM: Double? = nil) {
+                focalLengthMM: Double? = nil,
+                usesManualLens: Bool = false) {
         self.start = start
         self.exposureSeconds = exposureSeconds
         self.interval = interval
@@ -108,13 +124,16 @@ public struct CapturePlan: Codable, Equatable, Sendable {
         self.compression = compression
         self.ramp = ramp
         self.focalLengthMM = focalLengthMM
+        self.lensControl = usesManualLens ? .manual : nil
     }
 
     public var settings: ExposureSettings {
         ExposureSettings(iso: iso,
                          exposureSeconds: exposureSeconds,
                          aperture: aperture,
-                         compression: compression)
+                         compression: compression,
+                         usesManualLens: usesManualLens,
+                         focalLengthMM: focalLengthMM)
     }
 
     /// Exposure for a frame, taking an optional ramp into account.
@@ -132,10 +151,9 @@ public struct CapturePlan: Codable, Equatable, Sendable {
             }
             exposure = ramp.exposure(at: fraction)
         }
-        return ExposureSettings(iso: iso,
-                                exposureSeconds: max(0.0001, exposure),
-                                aperture: aperture,
-                                compression: compression)
+        var result = settings
+        result.exposureSeconds = max(0.0001, exposure)
+        return result
     }
 
     // MARK: - Display

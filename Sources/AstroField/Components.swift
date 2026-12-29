@@ -87,6 +87,7 @@ struct PanelSection<Content: View>: View {
     var title: String
     var subtitle: String?
     var help: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded: Bool
     @State private var showHelp = false
     private let content: () -> Content
@@ -107,7 +108,7 @@ struct PanelSection<Content: View>: View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.12)) { expanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { expanded.toggle() }
                 } label: {
                     HStack(spacing: 7) {
                         Text(title.uppercased())
@@ -142,6 +143,7 @@ struct PanelSection<Content: View>: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(Text(title + " " + L10n.text("说明")))
                     .help(L10n.text("说明"))
                     .popover(isPresented: $showHelp, arrowEdge: .trailing) {
                         Text(help)

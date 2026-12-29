@@ -58,7 +58,7 @@ brew install libraw
 LIBRAW_PREFIX="$(brew --prefix libraw)" swift build
 ```
 
-构建脚本默认在 `/opt/homebrew/opt/libraw` 下查找头文件。使用其他路径时，在运行测试和打包时也设置 `LIBRAW_PREFIX`。解码采用 half-size、单位白平衡和线性 gamma。曝光计算使用传感器白电平作为满量程。启用这条路径的构建会动态链接 LibRaw（LGPL/CDDL）。
+构建脚本默认在 `/opt/homebrew/opt/libraw` 下查找头文件。使用其他路径时，在运行测试和打包时也设置 `LIBRAW_PREFIX`。解码采用 half-size、单位白平衡和线性 gamma。处理后的线性 16 位图像以 65535 为满量程，原始传感器白电平单独保存。100% 检查使用全尺寸解码。启用这条路径的构建会动态链接 LibRaw（LGPL/CDDL）。
 
 ## 用 Nikon SDK 调试 MAID
 
@@ -72,3 +72,22 @@ export NIKON_SDK_FRAMEWORKS="/path/to/TestApp/Frameworks"
 ```
 
 `NIKON_SDK_HEADERS` 应包含 `Maid3.h`。`run.sh` 将运行所需的框架复制到构建目录。要切回常规构建，执行 `unset NIKON_SDK_HEADERS` 后再运行 `swift build`。
+
+## 0.1.1 回归检查
+
+在独立目录执行两种解码配置。前一条需要已安装 Homebrew LibRaw。
+
+```sh
+LIBRAW_PREFIX="$(brew --prefix libraw)" ASTROFIELD_DISABLE_LIBRAW=0 swift test --scratch-path .build/raw-tests
+ASTROFIELD_DISABLE_LIBRAW=1 swift test --scratch-path .build/core-image-tests
+swift run afspike selftest
+./scripts/build_app.sh release --universal
+for arch in arm64 x86_64; do
+  lipo dist/AstroField.app/Contents/MacOS/AstroField -verify_arch "$arch"
+done
+codesign --verify --deep --strict dist/AstroField.app
+```
+
+`AstroFieldReviewTests` 保存了审查时的复现用例。`AstroFieldAppTests` 通过临时目录、模拟相机和 TIFF 回放覆盖应用流程。`NikonSessionTests` 和 `ICCCameraTests` 使用离线命令替身。两项本地取景测试需要 `logs/hw-z7ii/icclv/icc_000213.jpg`，其中导出预览还需要 `ASTROFIELD_STRETCH_OUT`。真机检查见 [Z7 II 验收清单](Z7II_APP_ACCEPTANCE.md)。
+
+调试界面时可以用 `ASTROFIELD_SUPPORT_ROOT`、`ASTROFIELD_SESSION_ROOT` 和 `ASTROFIELD_DARK_DIR` 分别隔离预设、拍摄和暗场目录。用模拟相机设置 `ASTROFIELD_DEMO=manual` 预览手动镜头面板。

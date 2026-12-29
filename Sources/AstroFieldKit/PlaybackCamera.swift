@@ -71,20 +71,17 @@ public final class PlaybackCamera: CameraDevice, @unchecked Sendable {
 
     public func apply(_ settings: ExposureSettings) async throws {
         guard status.state.isConnected else { throw CameraError.disconnected }
-        lock.lock()
-        self.settings = settings
-        lock.unlock()
+        lock.withLock { self.settings = settings }
         // Playback deliberately does not physically change anything.
     }
 
     public func capture(sequence: Int) async throws -> ImageRecord {
         guard status.state.isConnected else { throw CameraError.disconnected }
-        guard !files.isEmpty else { throw CameraError.captureFailed(L10n.text("所选目录里没有可回放的照片")) }
-        lock.lock()
-        let url = files[index % files.count]
-        index += 1
-        let settings = self.settings
-        lock.unlock()
+        let (url, settings) = try lock.withLock { () throws -> (URL, ExposureSettings) in
+            guard !files.isEmpty else { throw CameraError.captureFailed(L10n.text("所选目录里没有可回放的照片")) }
+            defer { index += 1 }
+            return (files[index % files.count], self.settings)
+        }
         if simulateTiming { try? await sleep(deliveryDelay) }
 
         let meta = ImageLoader.metadata(url: url)
@@ -96,6 +93,7 @@ public final class PlaybackCamera: CameraDevice, @unchecked Sendable {
             if let iso = meta.iso { effective.iso = iso }
             if let exposure = meta.exposureSeconds { effective.exposureSeconds = exposure }
             if let aperture = meta.aperture { effective.aperture = aperture }
+            if let focal = meta.focalLengthMM { effective.focalLengthMM = focal }
             note += L10n.text("（参数来自文件元数据；不随计划改变）")
         } else {
             note += L10n.text("（文件无元数据，参数仅记录，不改变文件）")

@@ -65,6 +65,25 @@ final class ImageSupportTests: XCTestCase {
         XCTAssertNil(image.cropped(x: 100, y: 0, width: 40, height: 30))
     }
 
+    func testNativeCropUsesTopLeftCoordinatesAndIgnoresPreviewWidth() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("tif")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let frame = LumaImage(width: 100, height: 50,
+                              pixels: (0..<5000).map { Float($0) * 10 })
+        try TIFFWriter.write(frame, to: url)
+        let rect = CGRect(x: 10, y: 5, width: 30, height: 8)
+        let native = try XCTUnwrap(ImageLoader.fullResolutionLuma(url: url, crop: rect))
+        XCTAssertEqual(native.width, 30)
+        XCTAssertEqual(native.height, 8)
+        XCTAssertEqual(native.pixels[0], 5_100, accuracy: 2)
+        XCTAssertEqual(native.pixels[239], 12_390, accuracy: 2)
+        let cropped = try XCTUnwrap(ImageLoader.luma(url: url, maxWidth: 10, crop: rect))
+        XCTAssertEqual(cropped.pixels, native.pixels)
+        XCTAssertNil(ImageLoader.fullResolutionLuma(
+            url: url, crop: CGRect(x: 200, y: 0, width: 32, height: 32)))
+    }
+
     func testLiveStackerAlignsTranslation() {
         let stars: [(x: Double, y: Double, flux: Double, sigma: Double)] = [
             (60, 60, 9000, 1.8), (160, 80, 12000, 1.8), (260, 60, 8000, 1.8),

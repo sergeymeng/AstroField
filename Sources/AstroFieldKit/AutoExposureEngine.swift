@@ -31,8 +31,7 @@ public struct AutoExposureConfig: Sendable, Equatable {
 public struct AutoExposureSample: Sendable, Equatable {
     public var settings: ExposureSettings
     public var metrics: FrameMetrics
-    /// Full-scale value of the measured luminance (65535 for display-referred,
-    /// the sensor white level for linear RAW).
+    /// Full-scale value of the decoded luminance, including any decoder scaling.
     public var maxValue: Float
 
     public init(settings: ExposureSettings, metrics: FrameMetrics,
@@ -159,20 +158,22 @@ public struct AutoExposureRunner: Sendable {
 
     public func run(initial: ExposureSettings,
                     focalLengthMM: Double?,
+                    updatedFocalLength: (@Sendable () -> Double?)? = nil,
                     probe: @escaping @Sendable (ExposureSettings) async throws -> AutoExposureSample,
                     onStep: @escaping @Sendable (AutoExposureSample) async -> Void = { _ in }) async -> AutoExposureResult {
         let aperture = initial.aperture ?? 2.8
-        let focal = max(1, focalLengthMM ?? config.fallbackFocalLengthMM)
-        let trailingLimit = AutoExposureMath.trailingLimitSeconds(
-            focalLengthMM: focal, aperture: aperture,
+        let focal = (focalLengthMM ?? initial.focalLengthMM).flatMap {
+            $0.isFinite && $0 > 0 ? $0 : nil
+        }
+        var trailingLimit = AutoExposureMath.trailingLimitSeconds(
+            focalLengthMM: focal ?? config.fallbackFocalLengthMM, aperture: aperture,
             pixelPitchMicrons: config.pixelPitchMicrons)
 
-        var settings = ExposureSettings(
-            iso: quantizedISO(initial.iso),
-            exposureSeconds: quantizedShutter(
-                min(config.initialShutterSeconds, trailingLimit)),
-            aperture: initial.aperture,
-            compression: initial.compression)
+        // ISO and shutter are the only camera controls changed by the search.
+        var settings = initial
+        settings.focalLengthMM = focal
+        settings.iso = quantizedISO(initial.iso)
+        settings.exposureSeconds = quantizedShutter(min(config.initialShutterSeconds, trailingLimit))
 
         var samples: [AutoExposureSample] = []
         var trailingRetries = 0
@@ -181,7 +182,7 @@ public struct AutoExposureRunner: Sendable {
 
         while loops < 12 {
             loops += 1
-            let sample: AutoExposureSample
+            var sample: AutoExposureSample
             do {
                 sample = try await probe(settings)
             } catch {
@@ -189,6 +190,17 @@ public struct AutoExposureRunner: Sendable {
                     status: .unconfirmed(L10n.text("测量失败：%@", error)),
                     settings: settings, samples: samples,
                     message: L10n.text("自动曝光中止：%@", error))
+            }
+            // EXIF is available only after the first trial. An explicit lens
+            // setting takes precedence, including one entered for a manual lens.
+            if settings.focalLengthMM == nil,
+               let measured = updatedFocalLength?() ?? sample.settings.focalLengthMM,
+               measured.isFinite, measured > 0 {
+                settings.focalLengthMM = measured
+                sample.settings.focalLengthMM = measured
+                trailingLimit = AutoExposureMath.trailingLimitSeconds(
+                    focalLengthMM: measured, aperture: aperture,
+                    pixelPitchMicrons: config.pixelPitchMicrons)
             }
             samples.append(sample)
             await onStep(sample)
@@ -202,6 +214,11 @@ public struct AutoExposureRunner: Sendable {
                                           message: message)
             }
             // Trailing is the hard constraint: shorten before raising ISO.
+            let longestShutter = quantizedShutter(trailingLimit)
+            if settings.exposureSeconds > longestShutter {
+                settings.exposureSeconds = longestShutter
+                continue
+            }
             if metrics.medianEccentricity > config.maxEccentricity,
                settings.exposureSeconds > config.shutterRange.lowerBound + 1e-6,
                trailingRetries < config.maxTrailingRetries {

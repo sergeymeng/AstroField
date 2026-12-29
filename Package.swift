@@ -96,6 +96,11 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "AstroFieldAppTests",
+            dependencies: ["AstroField", "AstroFieldKit"],
+            path: "Tests/AstroFieldAppTests"
+        ),
+        .testTarget(
             name: "AFSpikeCoreTests",
             dependencies: ["AFSpikeCore"],
             path: "Tests/AFSpikeCoreTests"

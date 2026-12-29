@@ -39,57 +39,59 @@ struct ParameterBarView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ParameterCell(label: "ISO", value: "\(model.plan.iso)") {
-                    editor = .iso
-                }
-                .popover(isPresented: binding(.iso), arrowEdge: .bottom) {
-                    ISOEditor(editor: $editor)
-                        .environmentObject(model)
-                        .environment(\.palette, palette)
-                }
+                            editor = .iso
+                        }
+                        .popover(isPresented: binding(.iso), arrowEdge: .bottom) {
+                            ISOEditor(editor: $editor)
+                                .environmentObject(model)
+                                .environment(\.palette, palette)
+                        }
 
-                ParameterCell(label: "SHUTTER",
-                              value: exposureValue,
-                              unit: L10n.text("秒"),
-                              detail: model.plan.ramp.map {
-                                  L10n.text("渐变 %@→%@", CapturePlan.formatDuration($0.startSeconds), CapturePlan.formatDuration($0.endSeconds))
-                              }) {
-                    editor = .exposure
-                }
-                .popover(isPresented: binding(.exposure), arrowEdge: .bottom) {
-                    ExposureEditor(editor: $editor)
-                        .environmentObject(model)
-                        .environment(\.palette, palette)
-                }
+                        ParameterCell(label: "SHUTTER",
+                                      value: exposureValue,
+                                      unit: L10n.text("秒"),
+                                      detail: model.plan.ramp.map {
+                                          L10n.text("渐变 %@→%@", CapturePlan.formatDuration($0.startSeconds), CapturePlan.formatDuration($0.endSeconds))
+                                      }) {
+                            editor = .exposure
+                        }
+                        .popover(isPresented: binding(.exposure), arrowEdge: .bottom) {
+                            ExposureEditor(editor: $editor)
+                                .environmentObject(model)
+                                .environment(\.palette, palette)
+                        }
 
-                ParameterCell(label: "IRIS",
-                              value: model.plan.aperture.map { String(format: "f/%.1f", $0) } ?? "—") {
-                    editor = .aperture
-                }
-                .popover(isPresented: binding(.aperture), arrowEdge: .bottom) {
-                    ApertureEditor(editor: $editor)
-                        .environmentObject(model)
-                        .environment(\.palette, palette)
-                }
+                        ParameterCell(label: "IRIS",
+                                      value: model.plan.aperture.map { String(format: "f/%.1f", $0) } ?? "—",
+                                      detail: model.manualLens ? L10n.text("手动镜头") : nil) {
+                            editor = .aperture
+                        }
+                        .popover(isPresented: binding(.aperture), arrowEdge: .bottom) {
+                            ApertureEditor(editor: $editor)
+                                .environmentObject(model)
+                                .environment(\.palette, palette)
+                        }
 
-                ParameterCell(label: "START", value: shortStart) {
-                    editor = .start
-                }
-                .popover(isPresented: binding(.start), arrowEdge: .bottom) {
-                    StartEditor(editor: $editor)
-                        .environmentObject(model)
-                        .environment(\.palette, palette)
-                }
+                        ParameterCell(label: "START", value: shortStart) {
+                            editor = .start
+                        }
+                        .popover(isPresented: binding(.start), arrowEdge: .bottom) {
+                            StartEditor(editor: $editor)
+                                .environmentObject(model)
+                                .environment(\.palette, palette)
+                        }
+                        .disabled(model.isRunning)
 
-                ParameterCell(label: "INTERVAL",
-                              value: shortInterval,
-                              detail: intervalDetail) {
-                    editor = .interval
-                }
-                .popover(isPresented: binding(.interval), arrowEdge: .bottom) {
-                    IntervalEditor(editor: $editor)
-                        .environmentObject(model)
-                        .environment(\.palette, palette)
-                }
+                        ParameterCell(label: "INTERVAL",
+                                      value: shortInterval,
+                                      detail: intervalDetail) {
+                            editor = .interval
+                        }
+                        .popover(isPresented: binding(.interval), arrowEdge: .bottom) {
+                            IntervalEditor(editor: $editor)
+                                .environmentObject(model)
+                                .environment(\.palette, palette)
+                        }
 
                         ParameterCell(label: "END", value: shortEnd, unit: endUnit) {
                             editor = .end
@@ -101,6 +103,8 @@ struct ParameterBarView: View {
                         }
                     }
                 }
+
+                .disabled(!model.canEditPlan)
 
                 Spacer(minLength: 8)
                 actionButtons.fixedSize()
@@ -127,7 +131,7 @@ struct ParameterBarView: View {
                 Label(L10n.text("试拍"), systemImage: "camera")
             }
             .buttonStyle(CinemaButtonStyle(compact: true))
-            .disabled(model.isRunning || model.isSingleShot || model.findStarMode)
+            .disabled(!model.canBeginCapture)
 
             Button {
                 model.toggleStartPause()
@@ -141,7 +145,7 @@ struct ParameterBarView: View {
                 }
             }
             .buttonStyle(CinemaButtonStyle(prominent: !model.isRunning || model.isPaused, compact: true))
-            .disabled(model.status.state.isConnected == false || model.findStarMode)
+            .disabled(!model.canToggleSequence)
 
             Button {
                 model.stopSequence()
@@ -293,25 +297,20 @@ private struct ApertureEditor: View {
 
     var body: some View {
         EditorShell(title: L10n.text("光圈")) {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4),
-                      spacing: 4) {
-                ForEach(values, id: \.self) { value in
-                    Button(String(format: "f/%.1f", value)) {
-                        model.plan.aperture = value
-                        editor = nil
+            LensControls(showElectronicFocalLength: false)
+            if !model.manualLens {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4),
+                          spacing: 4) {
+                    ForEach(values, id: \.self) { value in
+                        Button(String(format: "f/%.1f", value)) {
+                            model.plan.aperture = value
+                            editor = nil
+                        }
+                        .buttonStyle(ChipButtonStyle(
+                            selected: model.plan.aperture.map { abs($0 - value) < 0.01 } ?? false))
                     }
-                    .buttonStyle(ChipButtonStyle(
-                        selected: model.plan.aperture.map { abs($0 - value) < 0.01 } ?? false))
                 }
             }
-            Button(L10n.text("固定光圈 / 无电子光圈")) {
-                model.plan.aperture = nil
-                editor = nil
-            }
-            .buttonStyle(ChipButtonStyle(selected: model.plan.aperture == nil))
-            Text(L10n.text("镜头是否支持由设备能力决定；不支持时只记录不设置。"))
-                .font(CinemaFont.tiny(10))
-                .foregroundStyle(.secondary)
         }
     }
 }

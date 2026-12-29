@@ -10,7 +10,7 @@ AstroField lets you focus a USB-connected Nikon on a star and shoot a sequence f
 
 ## Run on macOS
 
-[Download AstroField 0.1.0 for Mac](https://github.com/sergeymeng/AstroField/releases/download/v0.1.0/AstroField-0.1.0-macOS-universal.zip). Unzip it and drag AstroField to Applications. The app runs on Intel and Apple silicon Macs with macOS 14 or later.
+[Download the earlier 0.1.0 release for Mac](https://github.com/sergeymeng/AstroField/releases/download/v0.1.0/AstroField-0.1.0-macOS-universal.zip). Unzip it and drag AstroField to Applications. The app runs on Intel and Apple silicon Macs with macOS 14 or later.
 
 Use the globe at the top right of the window to choose English, 简体中文 or Follow System. The window updates immediately and remembers your choice for the next launch.
 
@@ -23,6 +23,13 @@ swift run AstroField
 ```
 
 The simulator opens on launch, so you can try a sequence straight away. To use a camera, set its USB mode to MTP/PTP and select **Nikon USB** from the source menu at the top of the window. For a Finder app, run `./scripts/build_app.sh` and open `dist/AstroField.app`.
+
+## Using a manual lens in 0.1.1
+
+1. Enable **Manual lens** in **AUTO** or **IRIS**. If a Nikon reports no valid electronic aperture at connection, AstroField enables this mode automatically. Check the switch when using a chipped adapter.
+2. Set the aperture on the lens and enter its f-number and focal length, such as f/2.8 and 14 mm. You can shoot with either field blank. Auto exposure needs both to estimate a shutter limit and adjusts only ISO and shutter speed.
+3. Center a bright star. In **FOCUS**, zoom to 4× and turn the focus ring slowly. Aim for small stars and low FWHM. If no value appears, try the star finder. Exit the finder and check a test frame at full resolution. During a sequence, pause and let the current frame finish before adjusting focus.
+4. Session JSON and CSV store the entered values. Original EXIF stays untouched. Electronic aperture commands, lens movements, automatic refocus, focus bracketing and group focus offsets are disabled. Save a preset for each manual lens and load it when you change lenses. After switching to an electronic lens, reconnect, turn Manual lens off and check the aperture and focal length.
 
 ## When the viewfinder looks like noise
 

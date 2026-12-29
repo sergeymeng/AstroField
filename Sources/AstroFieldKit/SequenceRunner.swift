@@ -9,8 +9,7 @@ public struct RealSequenceClock: SequenceClock {
     public init() {}
     public var now: Date { Date() }
     public func sleep(seconds: Double) async throws {
-        guard seconds > 0 else { return }
-        guard seconds > 0 else { return }
+        guard seconds.isFinite && seconds > 0 else { return }
         try await Task.sleep(nanoseconds: UInt64(min(seconds, 3600) * 1_000_000_000))
     }
 }
@@ -28,9 +27,7 @@ public final class CountingClock: SequenceClock, @unchecked Sendable {
         return current
     }
     public func sleep(seconds: Double) async throws {
-        lock.lock()
-        current = current.addingTimeInterval(max(0, seconds))
-        lock.unlock()
+        lock.withLock { current = current.addingTimeInterval(max(0, seconds)) }
         await Task.yield()
     }
 }
@@ -77,6 +74,7 @@ public actor SequenceRunner {
     private var plan: CapturePlan
     private let clock: SequenceClock
     private let sequenceStart: Int
+    private var nextSequence = 0
     private var stream: AsyncStream<Event>?
     private var continuation: AsyncStream<Event>.Continuation?
     private var loopTask: Task<Void, Never>?
@@ -108,16 +106,36 @@ public actor SequenceRunner {
         progress
     }
 
-    public func updatePlan(_ plan: CapturePlan) {
+    /// Do not change the active frame's settings during a suspension point.
+    @discardableResult
+    public func updatePlan(_ plan: CapturePlan) -> Bool {
+        guard loopTask == nil || paused, fatalIssue(in: plan) == nil else { return false }
         self.plan = plan
+        return true
+    }
+
+    @discardableResult
+    public func resume(updating plan: CapturePlan) -> Bool {
+        guard paused, !stopRequested, updatePlan(plan) else { return false }
+        resume()
+        return true
+    }
+
+    /// A refocus verification is saved in the same session, but must not
+    /// consume a light frame or share a number with the next light.
+    public func reserveVerificationSequence() -> Int? {
+        guard paused, progress.phase == .paused, !stopRequested else { return nil }
+        defer { nextSequence += 1 }
+        return nextSequence
     }
 
     public func start() {
         guard loopTask == nil else { return }
-        stopRequested = false
+        // A stop can arrive while a new stream is being attached, before start().
         paused = false
         pauseAfterCurrentRequested = false
         capturing = false
+        nextSequence = sequenceStart
         progress = SequenceProgress()
         progress.phase = .idle
         emit(.progress(progress))
@@ -162,12 +180,13 @@ public actor SequenceRunner {
     private func runLoop() async {
         defer {
             continuation?.finish()
+            stopRequested = false
             loopTask = nil
             continuation = nil
             stream = nil
         }
 
-        if let fatal = fatalIssue() {
+        if let fatal = fatalIssue(in: plan) {
             progress.phase = .failed
             progress.message = fatal
             progress.issues = ScheduleCalculator.preflight(plan: plan)
@@ -183,7 +202,7 @@ public actor SequenceRunner {
         }
 
         let first = ScheduleCalculator.firstStart(plan: plan, now: clock.now)
-        var startedAt = first
+        let startedAt = first
         progress.startedAt = startedAt
         progress.expectedEnd = ScheduleCalculator.expectedEnd(plan: plan, now: clock.now)
         progress.phase = .waitingToStart
@@ -192,9 +211,13 @@ public actor SequenceRunner {
 
         var nextStart = first
         var lastPlanned = first
+        var lastCompleted = first
         var frame = 0
 
         while !stopRequested {
+            // A completed plan has no next slot to wait for, even if paused.
+            if ScheduleCalculator.endReached(plan: plan, start: startedAt,
+                                             nextStart: nextStart, frame: frame) { break }
             if paused {
                 progress.phase = .paused
                 progress.nextStart = nil
@@ -204,11 +227,22 @@ public actor SequenceRunner {
                     try? await clock.sleep(seconds: 0.1)
                 }
                 if stopRequested { break }
-                nextStart = clock.now.addingTimeInterval(0.5)
-                lastPlanned = nextStart
+                // Pausing cannot make a delayed start or an interval fire early.
+                // Recompute after edits, retaining the last frame as the anchor.
+                if frame > 0 {
+                    switch plan.interval {
+                    case .afterExposure(let seconds):
+                        nextStart = lastCompleted.addingTimeInterval(seconds)
+                    case .fixedStart:
+                        nextStart = nextStartAfterFrame(previousPlanned: lastPlanned)
+                    }
+                }
+                nextStart = max(nextStart, clock.now)
+                progress.expectedEnd = estimateEnd(startedAt: startedAt, framesDone: frame)
                 progress.phase = .waitingInterval
                 progress.message = L10n.text("已继续")
                 emit(.progress(progress))
+                continue
             }
 
             let wait = nextStart.timeIntervalSince(clock.now)
@@ -228,7 +262,7 @@ public actor SequenceRunner {
             }
 
             if ScheduleCalculator.endReached(plan: plan, start: startedAt,
-                                             nextStart: nextStart, frame: frame) {
+                                             nextStart: max(nextStart, clock.now), frame: frame) {
                 break
             }
 
@@ -251,10 +285,25 @@ public actor SequenceRunner {
             do {
                 try await camera.apply(frameSettings)
             } catch {
-                progress.lastError = String(describing: error)
+                if stopRequested { break }
+                let reason = String(describing: error)
+                progress.lastError = reason
+                progress.failed += 1
+                progress.message = reason
+                progress.phase = .failed
+                progress.exposureEnd = nil
+                progress.nextStart = nil
+                emit(.failed(index: frame, message: reason))
                 emit(.progress(progress))
+                emit(.finished(progress))
+                return
             }
 
+            // Actor reentrancy: the user can stop or pause while USB writes run.
+            if stopRequested { break }
+            if paused { continue }
+            if ScheduleCalculator.endReached(plan: plan, start: startedAt,
+                                             nextStart: clock.now, frame: frame) { break }
             lastPlanned = nextStart
             progress.phase = .exposing
             progress.nextStart = nil
@@ -265,7 +314,9 @@ public actor SequenceRunner {
             capturing = true
             progress.exposed += 1
             do {
-                let record = try await camera.capture(sequence: sequenceStart + frame)
+                let sequence = nextSequence
+                nextSequence += 1
+                let record = try await camera.capture(sequence: sequence)
                 progress.saved += 1
                 emit(.captured(record))
             } catch {
@@ -281,28 +332,34 @@ public actor SequenceRunner {
                 paused = true
             }
 
-            nextStart = nextStartAfterFrame(previousPlanned: lastPlanned, frame: frame)
+            lastCompleted = clock.now
+            nextStart = nextStartAfterFrame(previousPlanned: lastPlanned)
             progress.expectedEnd = estimateEnd(startedAt: startedAt, framesDone: frame)
             progress.message = ""
             emit(.progress(progress))
         }
 
-        progress.phase = stopRequested ? .stopped : .finished
+        progress.phase = stopRequested ? .stopped : (progress.saved == 0 && progress.failed > 0 ? .failed : .finished)
         progress.nextStart = nil
         progress.exposureEnd = nil
         progress.message = stopRequested ? L10n.text("已停止") : L10n.text("计划完成")
+        if progress.phase == .failed { progress.message = progress.lastError ?? L10n.text("失败") }
         emit(.progress(progress))
         emit(.finished(progress))
     }
 
     // MARK: - Timing
 
-    private func fatalIssue() -> String? {
-        if plan.exposureSeconds <= 0 { return L10n.text("曝光时间必须大于 0") }
+    private func fatalIssue(in plan: CapturePlan) -> String? {
+        if let ramp = plan.ramp, !(ramp.startSeconds > 0 && ramp.startSeconds.isFinite &&
+                                   ramp.endSeconds > 0 && ramp.endSeconds.isFinite) {
+            return L10n.text("曝光渐变的起止值必须大于 0")
+        }
+        if !plan.exposureSeconds.isFinite || plan.exposureSeconds <= 0 { return L10n.text("曝光时间必须大于 0") }
         switch plan.interval {
-        case .fixedStart(let seconds) where seconds <= 0:
+        case .fixedStart(let seconds) where !seconds.isFinite || seconds <= 0:
             return L10n.text("固定间隔必须大于 0")
-        case .afterExposure(let seconds) where seconds < 0:
+        case .afterExposure(let seconds) where !seconds.isFinite || seconds < 0:
             return L10n.text("曝光后等待不能为负")
         default:
             break
@@ -310,7 +367,7 @@ public actor SequenceRunner {
         switch plan.end {
         case .count(let count) where count <= 0:
             return L10n.text("目标张数必须大于 0")
-        case .duration(let seconds) where seconds <= 0:
+        case .duration(let seconds) where !seconds.isFinite || seconds <= 0:
             return L10n.text("持续时长必须大于 0")
         case .at(let date) where date < clock.now:
             return L10n.text("结束时刻已经过去")
@@ -320,7 +377,7 @@ public actor SequenceRunner {
         return nil
     }
 
-    private func nextStartAfterFrame(previousPlanned: Date, frame: Int) -> Date {
+    private func nextStartAfterFrame(previousPlanned: Date) -> Date {
         let now = clock.now
         let guardTime = 0.3
         switch plan.interval {

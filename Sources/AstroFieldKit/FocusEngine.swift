@@ -91,6 +91,29 @@ public actor FocusSearcher {
         var samples: [FocusSample] = []
         var position = 0
 
+        func usable(_ measurement: FocusMeasurement) -> Bool {
+            measurement.starCount >= max(1, config.minStars)
+                && measurement.medianFWHM.isFinite && measurement.medianFWHM > 0
+        }
+
+        func checkCancellation() throws {
+            if Task.isCancelled || shouldCancel() { throw CancellationError() }
+        }
+
+        // A measurement may trigger a fresh exposure when LiveView is dim.
+        // Check after each suspension before issuing another camera command.
+        func measure() async throws -> FocusMeasurement {
+            try checkCancellation()
+            let result = try await probe.measure()
+            try checkCancellation()
+            return result
+        }
+
+        func move(_ steps: Int) async throws {
+            try checkCancellation()
+            try await probe.move(signedSteps: steps)
+        }
+
         /// Move to `target`, overshooting first and approaching from one side
         /// so the lens backlash is taken up consistently.
         func moveApproaching(_ target: Int) async throws {
@@ -99,10 +122,10 @@ public actor FocusSearcher {
             let direction = delta > 0 ? 1 : -1
             let overshoot = min(max(0, config.approachOvershoot), abs(delta))
             if overshoot > 0 {
-                try await probe.move(signedSteps: delta + direction * overshoot)
-                try await probe.move(signedSteps: -direction * overshoot)
+                try await move(delta + direction * overshoot)
+                try await move(-direction * overshoot)
             } else {
-                try await probe.move(signedSteps: delta)
+                try await move(delta)
             }
             position = target
         }
@@ -116,11 +139,11 @@ public actor FocusSearcher {
         }
 
         do {
-            let baseline = try await probe.measure()
+            let baseline = try await measure()
             let baseSample = FocusSample(relativeSteps: 0, measurement: baseline)
             samples.append(baseSample)
             onSample?(baseSample)
-            guard baseline.starCount >= config.minStars, baseline.medianFWHM > 0 else {
+            guard usable(baseline) else {
                 return finish(.unconfirmed, bestSteps: nil, baseline: baseline, best: nil,
                               confidence: 0,
                               message: L10n.text("星点不足 %@", baseline.starCount))
@@ -130,10 +153,6 @@ public actor FocusSearcher {
             var bestPos = 0
 
             for direction in [1, -1] {
-                if shouldCancel() {
-                    return finish(.cancelled, bestSteps: bestPos, baseline: baseline,
-                                  best: best, confidence: 0, message: L10n.text("已取消"))
-                }
                 if position != 0 {
                     try await moveApproaching(0)
                 }
@@ -144,19 +163,15 @@ public actor FocusSearcher {
                 var lostStars = false
 
                 for _ in 0..<config.maxCoarseMovesPerDirection {
-                    if shouldCancel() {
-                        return finish(.cancelled, bestSteps: bestPos, baseline: baseline,
-                                      best: best, confidence: 0, message: L10n.text("已取消"))
-                    }
                     let delta = direction * config.coarseStep
-                    try await probe.move(signedSteps: delta)
+                    try await move(delta)
                     position += delta
-                    let measurement = try await probe.measure()
+                    let measurement = try await measure()
                     let sample = FocusSample(relativeSteps: position, measurement: measurement)
                     samples.append(sample)
                     onSample?(sample)
 
-                    if measurement.starCount < config.minStars {
+                    if !usable(measurement) {
                         lostStars = true
                         break
                     }
@@ -190,21 +205,17 @@ public actor FocusSearcher {
                 try await moveApproaching(bestPos + first * config.fineStep)
             }
             for offset in offsets {
-                if shouldCancel() {
-                    return finish(.cancelled, bestSteps: bestPos, baseline: baseline,
-                                  best: best, confidence: 0, message: L10n.text("已取消"))
-                }
                 let target = bestPos + offset * config.fineStep
                 let delta = target - position
                 if delta != 0 {
-                    try await probe.move(signedSteps: delta)
+                    try await move(delta)
                     position = target
                 }
-                let measurement = try await probe.measure()
+                let measurement = try await measure()
                 let sample = FocusSample(relativeSteps: position, measurement: measurement)
                 samples.append(sample)
                 onSample?(sample)
-                if measurement.starCount >= config.minStars,
+                if usable(measurement),
                    measurement.medianFWHM < fineBest.medianFWHM {
                     fineBest = measurement
                     fineBestPos = target
@@ -217,11 +228,12 @@ public actor FocusSearcher {
             // Verify with repeated measurements at the chosen position.
             var verifications: [FocusMeasurement] = []
             for _ in 0..<max(1, config.verifySamples) {
-                if shouldCancel() {
-                    return finish(.cancelled, bestSteps: fineBestPos, baseline: baseline,
-                                  best: fineBest, confidence: 0, message: L10n.text("已取消"))
+                let measurement = try await measure()
+                guard usable(measurement) else {
+                    return finish(.unconfirmed, bestSteps: fineBestPos, baseline: baseline,
+                                  best: nil, confidence: 0, message: L10n.text("尚未确认"))
                 }
-                verifications.append(try await probe.measure())
+                verifications.append(measurement)
             }
             let verified = medianMeasurement(verifications) ?? fineBest
             let improvement = baseline.medianFWHM > 0
@@ -229,9 +241,9 @@ public actor FocusSearcher {
                 : 0
             let confidence = max(0, min(1, improvement / 0.20))
             let tolerance = config.alreadyFocusedTolerance
-            let nearestPositive = samples.filter { $0.relativeSteps > 0 }
+            let nearestPositive = samples.filter { $0.relativeSteps > 0 && usable($0.measurement) }
                 .min { $0.relativeSteps < $1.relativeSteps }
-            let nearestNegative = samples.filter { $0.relativeSteps < 0 }
+            let nearestNegative = samples.filter { $0.relativeSteps < 0 && usable($0.measurement) }
                 .max { $0.relativeSteps < $1.relativeSteps }
             let bothSidesWorse = (nearestPositive.map {
                 $0.measurement.medianFWHM > baseline.medianFWHM * (1 + tolerance)
@@ -239,7 +251,7 @@ public actor FocusSearcher {
                 $0.measurement.medianFWHM > baseline.medianFWHM * (1 + tolerance)
             } ?? false)
             let alreadyFocused = bothSidesWorse && fineBestPos == 0
-                && verified.medianFWHM >= baseline.medianFWHM * (1 - tolerance)
+                && abs(verified.medianFWHM - baseline.medianFWHM) <= baseline.medianFWHM * tolerance
 
             if verified.starCount >= config.minStars, improvement >= config.minImprovement {
                 return finish(.confirmed, bestSteps: fineBestPos, baseline: baseline,
@@ -257,6 +269,12 @@ public actor FocusSearcher {
                           best: verified, confidence: confidence,
                           message: String(format: L10n.text("尚未确认，改善 %.0f%%（阈值 %.0f%%）"),
                                           improvement * 100, config.minImprovement * 100))
+        } catch is CancellationError {
+            let best = samples.filter { usable($0.measurement) }
+                .min { $0.measurement.medianFWHM < $1.measurement.medianFWHM }
+            return finish(.cancelled, bestSteps: best?.relativeSteps,
+                          baseline: samples.first?.measurement, best: best?.measurement,
+                          confidence: 0, message: L10n.text("已取消"))
         } catch {
             return finish(.failed, bestSteps: nil, baseline: nil, best: nil,
                           confidence: 0, message: L10n.text("对焦失败：%@", error))

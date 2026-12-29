@@ -109,20 +109,39 @@ public struct CameraStatus: Sendable, Equatable {
     }
 }
 
+public enum LensControl: String, Codable, Sendable {
+    case electronic
+    case manual
+}
+
 public struct ExposureSettings: Codable, Equatable, Sendable {
     public var iso: Int
     public var exposureSeconds: Double
     public var aperture: Double?
     public var compression: CompressionChoice
+    public var focalLengthMM: Double?
+    // Optional for sidecars saved before lens controls were introduced.
+    public var lensControl: LensControl?
+    public var usesManualLens: Bool {
+        get { lensControl == .manual }
+        set { lensControl = newValue ? .manual : nil }
+    }
+
+    /// A manual aperture is metadata only, never a request to move the iris.
+    public var commandedAperture: Double? { usesManualLens ? nil : aperture }
 
     public init(iso: Int = 800,
                 exposureSeconds: Double = 10,
                 aperture: Double? = 2.8,
-                compression: CompressionChoice = .raw) {
+                compression: CompressionChoice = .raw,
+                usesManualLens: Bool = false,
+                focalLengthMM: Double? = nil) {
         self.iso = iso
         self.exposureSeconds = exposureSeconds
         self.aperture = aperture
         self.compression = compression
+        self.focalLengthMM = focalLengthMM
+        self.usesManualLens = usesManualLens
     }
 }
 

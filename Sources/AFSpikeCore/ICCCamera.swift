@@ -86,15 +86,29 @@ extension ICCCameraDelegate {
     public func cameraWasRemoved(_ camera: ICCCamera) {}
 }
 
+/// Pin a reconnect to the first Nikon body. Some cameras expose just a
+/// transport UUID; USB location is the last resort for anonymous devices.
+struct ICCDeviceIdentity: Equatable {
+    let product: Int32
+    let identifier: String
+
+    init?(vendor: Int32, product: Int32, serial: String?, uuid: String?, location: Int32) {
+        guard vendor == 0x04B0 else { return nil }
+        self.product = product
+        if let serial, !serial.isEmpty { identifier = "serial:" + serial }
+        else if let uuid, !uuid.isEmpty { identifier = "uuid:" + uuid }
+        else { identifier = "port:\(location)" }
+    }
+}
+
 /// Unified ImageCaptureCore PTP camera.
 ///
 /// This is the shared backend for the `afspike` CLI and future SwiftUI UI:
 /// connection, PTP pass-through, property read/write, live view, capture,
 /// bulb, object download, manual focus drive and monitor control.
 ///
-/// Threading: create and drive this class from the main thread. Callbacks from
-/// ImageCaptureCore are processed while the synchronous helpers pump the main
-/// run loop. Async completion-based APIs (`send`) can also be used directly.
+/// Drive this class on one serial run-loop thread. ImageCaptureCore can
+/// deliver callbacks while a synchronous command is pumping that run loop.
 public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegate {
 
     // MARK: - Public hooks
@@ -112,6 +126,10 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
     private let browser = ICDeviceBrowser()
     private let lock = NSLock()
     private var device: ICCameraDevice?
+    private var selectedBody: ICCDeviceIdentity?
+    /// Injectable synchronous transport for protocol tests without USB hardware.
+    typealias CommandTransport = (UInt16, [UInt32], Data?) throws -> PTPResponse
+    private let transport: CommandTransport?
     private var browserRunning = false
     private var sessionOpen = false
     private var sessionError: Error?
@@ -121,7 +139,14 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
     private var frameSequence: UInt64 = 0
 
     public override init() {
+        transport = nil
         super.init()
+    }
+
+    init(transport: @escaping CommandTransport) {
+        self.transport = transport
+        super.init()
+        sessionOpen = true
     }
 
     // MARK: - State
@@ -150,12 +175,12 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
         if !withLock({ browserRunning }) {
             browser.delegate = self
             browser.browsedDeviceTypeMask = .camera
-            browser.start()
             withLock { browserRunning = true }
+            browser.start()
         }
         guard waitUntil(timeout: timeout, { self.withLock { self.device != nil } }) else {
-            browser.stop()
             withLock { browserRunning = false }
+            browser.stop()
             throw ICCError.noCamera
         }
     }
@@ -169,13 +194,15 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
             sessionName = nil
         }
         cam.delegate = self
-        cam.ptpEventHandler = { [weak self] data in
-            self?.handlePTPEventContainer(data)
+        cam.ptpEventHandler = { [weak self, weak cam] data in
+            guard let self, let cam, self.withLock({ self.device === cam }) else { return }
+            self.handlePTPEventContainer(data)
         }
         cam.requestOpenSession()
         let settled = waitUntil(timeout: timeout) {
-            self.withLock { self.sessionOpen || self.sessionError != nil }
+            self.withLock { self.device !== cam || self.sessionOpen || self.sessionError != nil }
         }
+        guard withLock({ device === cam }) else { throw ICCError.notConnected }
         if let error = withLock({ sessionError }) {
             throw ICCError.sessionFailed(error.localizedDescription)
         }
@@ -196,18 +223,20 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
                 _ = try? sendOK(PTPOpcode.endLiveView, timeout: 5)
                 withLock { liveViewOn = false }
             }
-            if withLock({ sessionOpen }) {
-                cam.requestCloseSession()
-                withLock { sessionOpen = false }
-            }
             cam.delegate = nil
+            cam.ptpEventHandler = { _ in }
+            if withLock({ sessionOpen }) { cam.requestCloseSession() }
         }
-        if withLock({ browserRunning }) {
-            browser.stop()
-            withLock { browserRunning = false }
+        let shouldStop = withLock {
+            let wasRunning = browserRunning
+            browserRunning = false
+            device = nil
+            sessionOpen = false
+            liveViewOn = false
+            return wasRunning
         }
         browser.delegate = nil
-        withLock { device = nil }
+        if shouldStop { browser.stop() }
     }
 
     // MARK: - Run-loop helpers
@@ -237,8 +266,7 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
     /// Send one PTP command. The completion receives the data phase and response code.
     public func send(_ opcode: UInt16, _ params: [UInt32] = [], outData: Data? = nil,
                      completion: @escaping (Result<PTPResponse, ICCError>) -> Void) {
-        let cam = withLock { device }
-        guard let cam, withLock({ sessionOpen }) else {
+        guard let cam = withLock({ sessionOpen ? device : nil }) else {
             completion(.failure(.notConnected))
             return
         }
@@ -260,10 +288,35 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
     @discardableResult
     public func sendSync(_ opcode: UInt16, _ params: [UInt32] = [], outData: Data? = nil,
                          timeout: TimeInterval = 15) throws -> PTPResponse {
+        guard isSessionOpen else { throw ICCError.notConnected }
+        let response: PTPResponse
+        if let transport {
+            response = try transport(opcode, params, outData)
+        } else {
+            response = try waitForResponse(opcode, params, outData: outData, timeout: timeout)
+        }
+        // A sleeping body can close PTP without raising an ICC removal event.
+        // Invalidate the session immediately, even during object enumeration.
+        guard response.code != PTPResponseCode.sessionNotOpen else {
+            let wasOpen = withLock {
+                let open = sessionOpen
+                sessionOpen = false
+                liveViewOn = false
+                return open
+            }
+            if wasOpen { delegate?.camera(self, didCloseSessionWithError: ICCError.notConnected) }
+            throw ICCError.notConnected
+        }
+        return response
+    }
+
+    private func waitForResponse(_ opcode: UInt16, _ params: [UInt32], outData: Data?,
+                                 timeout: TimeInterval) throws -> PTPResponse {
         let box = ResultBox()
         send(opcode, params, outData: outData) { box.set($0) }
-        let settled = waitUntil(timeout: timeout) { box.value != nil }
-        guard settled, let result = box.value else {
+        waitUntil(timeout: timeout) { box.value != nil || !self.isSessionOpen }
+        guard let result = box.value else {
+            guard isSessionOpen else { throw ICCError.notConnected }
             throw ICCError.timeout(String(format: "op 0x%04X", opcode))
         }
         return try result.get()
@@ -413,8 +466,13 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
             emit(String(format: "warning: LiveViewProhibit = 0x%X", prohibit))
         }
         _ = try sendOK(PTPOpcode.startLiveView, timeout: timeout)
-        withLock { liveViewOn = true }
-        try waitDeviceReady(timeout: timeout)
+        do {
+            try waitDeviceReady(timeout: timeout)
+            withLock { liveViewOn = true }
+        } catch {
+            try? endLiveView()
+            throw error
+        }
     }
 
     public func endLiveView(timeout: TimeInterval = 10) throws {
@@ -497,11 +555,16 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
         guard let count = PTP.uint32le(data, at: 0) else {
             throw ICCError.invalidResponse("GetObjectHandles returned \(data.count) bytes")
         }
+        guard Int(count) == (data.count - 4) / 4, data.count % 4 == 0 else {
+            throw ICCError.invalidResponse("incomplete object handle list")
+        }
         var handles: [UInt32] = []
         handles.reserveCapacity(Int(count))
         var offset = 4
         for _ in 0..<Int(count) {
-            guard let handle = PTP.uint32le(data, at: offset) else { break }
+            guard let handle = PTP.uint32le(data, at: offset) else {
+                throw ICCError.invalidResponse("missing object handle")
+            }
             handles.append(handle)
             offset += 4
         }
@@ -528,11 +591,15 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
                                  pollInterval: TimeInterval = 0.5) throws -> UInt32 {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if let handles = try? objectHandles(),
-               let new = handles.first(where: { !baseline.contains($0) }) {
-                return new
+            do {
+                if let new = try objectHandles().first(where: { !baseline.contains($0) }) {
+                    return new
+                }
+            } catch ICCError.ptp(_, PTPResponseCode.deviceBusy) {
+                // No object yet. A closed session or transport failure must
+                // release the serial engine immediately for reconnection.
             }
-            pump(pollInterval)
+            pump(min(pollInterval, deadline.timeIntervalSinceNow))
         }
         throw ICCError.timeout("new object after capture")
     }
@@ -542,6 +609,7 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
     public func downloadObject(handle: UInt32, to directory: URL,
                                chunkSize: Int = 4 * 1024 * 1024,
                                progress: ((Int, Int) -> Void)? = nil) throws -> CaptureResult {
+        guard chunkSize > 0 else { throw ICCError.fileIO("invalid chunk size") }
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -564,15 +632,15 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
             let n = min(chunkSize, info.compressedSize - offset)
             let chunk = try sendOK(PTPOpcode.getPartialObject,
                                    [handle, UInt32(offset), UInt32(n)], timeout: 60)
-            guard !chunk.isEmpty else {
-                throw ICCError.invalidResponse("GetPartialObject returned 0 bytes at \(offset)")
+            guard !chunk.isEmpty, chunk.count <= n else {
+                throw ICCError.invalidResponse("GetPartialObject returned \(chunk.count) bytes at \(offset)")
             }
             data.append(chunk)
             offset += chunk.count
             progress?(offset, info.compressedSize)
         }
         do {
-            try data.write(to: url)
+            try data.write(to: url, options: .atomic)
         } catch {
             throw ICCError.fileIO(error.localizedDescription)
         }
@@ -580,6 +648,13 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
         let mbs = seconds > 0 ? Double(data.count) / seconds / 1_048_576 : 0
         emit(String(format: "saved %@ (%d bytes, %.1f MB/s)", url.path, data.count, mbs))
         return CaptureResult(handle: handle, info: info, url: url, bytes: data.count, seconds: seconds)
+    }
+
+    /// A long exposure can be followed by in-camera dark-frame processing
+    /// lasting another exposure. Keep the caller's timeout as a lower bound.
+    static func readyTimeout(exposure: Double?, timeout: TimeInterval) -> TimeInterval {
+        guard let exposure, exposure.isFinite, exposure > 0 else { return timeout }
+        return max(timeout, exposure * 2 + 30)
     }
 
     /// Full still-capture flow: baseline handles → settings → capture → ready →
@@ -591,25 +666,18 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
                         remoteMode: Bool = false,
                         timeout: TimeInterval = 120,
                         progress: ((Int, Int) -> Void)? = nil) throws -> CaptureResult {
-        if withLock({ liveViewOn }) {
-            try? endLiveView()
-        }
+        if isLiveViewActive { try endLiveView() }
         if remoteMode { try setCameraMode(remote: true) }
         let baseline = Set(try objectHandles())
         emit("baseline objects: \(baseline.count)")
-        if let compression {
-            do { try setCompression(compression) }
-            catch { emit("warning: set compression failed: \(error)") }
-        }
-        do { try setManualMode() }
-        catch { emit("warning: set Manual mode failed: \(error)") }
+        if let compression { try setCompression(compression) }
         if let exposure {
-            do { try setExposureTime(seconds: exposure) }
-            catch { emit("warning: set exposure failed: \(error)") }
+            try setManualMode()
+            try setExposureTime(seconds: exposure)
         }
         try initiateCapture()
         emit("InitiateCapture accepted")
-        try waitDeviceReady(timeout: min(timeout, 90))
+        try waitDeviceReady(timeout: Self.readyTimeout(exposure: exposure, timeout: timeout))
         emit("DeviceReady OK; polling for new object")
         let handle = try waitForNewObject(excluding: baseline, timeout: timeout)
         return try downloadObject(handle: handle, to: directory, progress: progress)
@@ -624,31 +692,30 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
                             remoteMode: Bool = false,
                             timeout: TimeInterval = 120,
                             progress: ((Int, Int) -> Void)? = nil) throws -> CaptureResult {
-        guard seconds > 0 else { throw ICCError.invalidResponse("bulb duration must be > 0") }
-        if withLock({ liveViewOn }) {
-            try? endLiveView()
+        guard seconds.isFinite, seconds > 0 else {
+            throw ICCError.invalidResponse("bulb duration must be finite and > 0")
         }
+        if isLiveViewActive { try endLiveView() }
         if remoteMode { try setCameraMode(remote: true) }
         let baseline = Set(try objectHandles())
         emit("baseline objects: \(baseline.count)")
-        if let compression {
-            do { try setCompression(compression) }
-            catch { emit("warning: set compression failed: \(error)") }
-        }
-        do { try setManualMode() }
-        catch { emit("warning: set Manual mode failed: \(error)") }
-        do { try setBulbExposure() }
-        catch { emit("warning: set bulb exposure failed: \(error)") }
+        if let compression { try setCompression(compression) }
+        try setManualMode()
+        try setBulbExposure()
         // Nikon's official bulb sequence sets both ExposureTime and ShutterSpeed
         // to 0xFFFFFFFF; ShutterSpeed rejection is non-fatal.
         do { try setUInt32(PTPProperty.shutterSpeed, 0xFFFF_FFFF) }
-        catch { emit("warning: set shutter speed failed: \(error)") }
+        catch ICCError.ptp(_, let code) {
+            emit(String(format: "warning: optional ShutterSpeed rejected: 0x%04X", code))
+        }
         try initiateCapture()
         emit("InitiateCapture (bulb \(seconds)s)")
-        pump(seconds)
+        if waitUntil(timeout: seconds, { !self.isSessionOpen }) {
+            throw ICCError.notConnected
+        }
         try terminateCapture()
         emit("TerminateCapture accepted")
-        try waitDeviceReady(timeout: min(timeout, 90))
+        try waitDeviceReady(timeout: max(timeout, seconds + 30))
         emit("DeviceReady OK; polling for new object")
         let handle = try waitForNewObject(excluding: baseline, timeout: timeout)
         return try downloadObject(handle: handle, to: directory, progress: progress)
@@ -695,46 +762,55 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
 
     @objc(deviceBrowser:didAddDevice:moreComing:)
     public func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
-        guard let camera = device as? ICCameraDevice else { return }
-        withLock { self.device = camera }
-        emit("device: \(device.name ?? "?") transport=\(device.transportType ?? "?")")
+        guard let camera = device as? ICCameraDevice,
+              let identity = ICCDeviceIdentity(vendor: camera.usbVendorID, product: camera.usbProductID,
+                                               serial: camera.serialNumberString, uuid: camera.uuidString,
+                                               location: camera.usbLocationID) else { return }
+        let selected = withLock {
+            guard browserRunning, self.device == nil,
+                  selectedBody == nil || selectedBody == identity else { return false }
+            selectedBody = identity
+            self.device = camera
+            return true
+        }
+        if selected { emit("device: \(device.name ?? "?") transport=\(device.transportType ?? "?")") }
     }
 
     @objc(deviceBrowser:didRemoveDevice:moreGoing:)
     public func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
-        emit("device removed: \(device.name ?? "?")")
-        withLock {
-            self.device = nil
-            self.sessionOpen = false
-            self.liveViewOn = false
-        }
-        delegate?.cameraWasRemoved(self)
+        didRemove(device)
     }
 
     // MARK: - ICDeviceDelegate
 
     @objc(device:didOpenSessionWithError:)
     public func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
+        let name = device.name
+        let current = withLock {
+            guard self.device === device else { return false }
+            sessionError = error
+            sessionOpen = error == nil
+            sessionName = name
+            return true
+        }
+        guard current else { return }
         if let error {
-            withLock { sessionError = error }
             emit("open session failed: \(error.localizedDescription)")
             return
         }
-        withLock {
-            sessionOpen = true
-            sessionName = device.name
-        }
-        emit("session opened: \(device.name ?? "?")")
-        delegate?.cameraDidOpenSession(self, name: device.name ?? "")
+        emit("session opened: \(name ?? "?")")
+        delegate?.cameraDidOpenSession(self, name: name ?? "")
     }
 
     @objc(device:didCloseSessionWithError:)
     public func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {
-        withLock {
+        let current = withLock {
+            guard self.device === device else { return false }
             sessionOpen = false
-            // A closed PTP session also ends live view on the camera side.
             liveViewOn = false
+            return true
         }
+        guard current else { return }
         if let error {
             emit("session closed with error: \(error.localizedDescription)")
         } else {
@@ -745,12 +821,15 @@ public final class ICCCamera: NSObject, ICDeviceBrowserDelegate, ICDeviceDelegat
 
     @objc(didRemoveDevice:)
     public func didRemove(_ device: ICDevice) {
-        emit("device removed: \(device.name ?? "?")")
-        withLock {
+        let current = withLock {
+            guard self.device === device else { return false }
             self.device = nil
             sessionOpen = false
             liveViewOn = false
+            return true
         }
+        guard current else { return }
+        emit("device removed: \(device.name ?? "?")")
         delegate?.cameraWasRemoved(self)
     }
 

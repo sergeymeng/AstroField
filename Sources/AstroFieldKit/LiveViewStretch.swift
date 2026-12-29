@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import CoreGraphics
 
@@ -79,17 +80,27 @@ public enum LiveViewStretch {
         guard drawn else { return nil }
 
         let pixelCount = width * height
+        // Match (54R + 183G + 19B) >> 8 without rounding. Compute luma
+        // once and reuse it for both the sampled histogram and display LUT.
+        var gray = [UInt8](repeating: 0, count: pixelCount)
+        let flags = vImage_Flags(kvImageNoFlags)
+        let w = vImagePixelCount(width), h = vImagePixelCount(height)
+        let converted = rgba.withUnsafeMutableBytes { rgbaBytes in
+            gray.withUnsafeMutableBytes { bytes in
+                var src = vImage_Buffer(data: rgbaBytes.baseAddress, height: h, width: w, rowBytes: width * 4)
+                var dst = vImage_Buffer(data: bytes.baseAddress, height: h, width: w, rowBytes: width)
+                return vImageMatrixMultiply_ARGB8888ToPlanar8(
+                    &src, &dst, [54, 183, 19, 0], 256, nil, 0, flags)
+            }
+        }
+        guard converted == kvImageNoError else { return nil }
         let stride = max(1, pixelCount / 120_000)
         var histogram = [Int32](repeating: 0, count: 256)
         var samples = 0
-        rgba.withUnsafeBufferPointer { source in
+        gray.withUnsafeBufferPointer { source in
             var index = 0
             while index < pixelCount {
-                let offset = index * 4
-                let luma = (54 * Int(source[offset])
-                            + 183 * Int(source[offset + 1])
-                            + 19 * Int(source[offset + 2])) >> 8
-                histogram[min(255, max(0, luma))] += 1
+                histogram[Int(source[index])] += 1
                 samples += 1
                 index += stride
             }
@@ -132,21 +143,12 @@ public enum LiveViewStretch {
             table[value] = UInt8(min(255, max(0, (normalized * 255).rounded())))
         }
 
-        var gray = [UInt8](repeating: 0, count: pixelCount)
-        table.withUnsafeBufferPointer { lut in
-            gray.withUnsafeMutableBufferPointer { output in
-                rgba.withUnsafeBufferPointer { source in
-                    for pixel in 0..<pixelCount {
-                        let offset = pixel * 4
-                        let luma = (54 * Int(source[offset])
-                                    + 183 * Int(source[offset + 1])
-                                    + 19 * Int(source[offset + 2])) >> 8
-                        output[pixel] = lut[min(255, max(0, luma))]
-                    }
-                }
-            }
+        let mapped = gray.withUnsafeMutableBytes { bytes in
+            var src = vImage_Buffer(data: bytes.baseAddress, height: h, width: w, rowBytes: width)
+            var dst = src
+            return vImageTableLookUp_Planar8(&src, &dst, table, flags)
         }
-
+        guard mapped == kvImageNoError else { return nil }
         guard let provider = CGDataProvider(data: Data(gray) as CFData),
               let output = CGImage(width: width, height: height,
                                    bitsPerComponent: 8, bitsPerPixel: 8,

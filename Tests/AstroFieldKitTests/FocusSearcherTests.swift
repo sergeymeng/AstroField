@@ -2,13 +2,12 @@ import XCTest
 @testable import AstroFieldKit
 
 final class FocusSearcherTests: XCTestCase {
-    final class CurveProbe: FocusProbe, @unchecked Sendable {
+    actor CurveProbe: FocusProbe {
         var position: Double = 0
         let best: Double
         let slopeBelow: Double
         let slopeAbove: Double
         var seed: UInt64 = 11
-        private let lock = NSLock()
 
         init(best: Double, slopeBelow: Double = 0.012, slopeAbove: Double = 0.020) {
             self.best = best
@@ -17,18 +16,13 @@ final class FocusSearcherTests: XCTestCase {
         }
 
         func move(signedSteps: Int) async throws {
-            lock.lock()
             position += Double(signedSteps)
-            lock.unlock()
         }
 
         func measure() async throws -> FocusMeasurement {
-            lock.lock()
-            let pos = position
             seed &+= 1
             var rng = SeededRandom(seed: seed)
-            lock.unlock()
-            let delta = pos - best
+            let delta = position - best
             let slope = delta < 0 ? slopeBelow : slopeAbove
             let fwhm = 2.0 + abs(delta) * slope + abs(rng.gaussian()) * 0.008
             return FocusMeasurement(medianFWHM: fwhm, starCount: 24, medianEccentricity: 0.12)
@@ -81,6 +75,33 @@ final class FocusSearcherTests: XCTestCase {
             config: .init(),
             shouldCancel: { counter.bump() > 3 })
         XCTAssertEqual(result.status, .cancelled)
+    }
+
+    func testCancellationBeforeBaselineDoesNotTriggerExposure() async {
+        let probe = ClosureFocusProbe(measure: {
+            XCTFail("No exposure should start after cancellation")
+            throw CancellationError()
+        }, move: { _ in XCTFail("Should not move a cancelled lens") })
+        let result = await FocusSearcher().run(probe: probe, shouldCancel: { true })
+        XCTAssertEqual(result.status, .cancelled)
+        XCTAssertTrue(result.samples.isEmpty)
+    }
+
+    func testInvalidVerificationIsNotAFalseImprovement() async {
+        for invalidWidth in [0.0, -1.0, Double.nan, Double.infinity] {
+            var config = FocusSearchConfig()
+            config.maxCoarseMovesPerDirection = 0
+            config.fineOffsets = [0]
+            let counter = CallCounter()
+            let probe = ClosureFocusProbe(measure: {
+                // First verification has an invalid FWHM, second would be valid.
+                // Averaging zero with the baseline would look like a 50% gain.
+                FocusMeasurement(medianFWHM: counter.bump() == 3 ? invalidWidth : 2,
+                                 starCount: 12, medianEccentricity: 0.1)
+            }, move: { _ in })
+            let result = await FocusSearcher().run(probe: probe, config: config)
+            XCTAssertEqual(result.status, .unconfirmed)
+        }
     }
 
     func testFlatCurveIsNotConfirmed() async {

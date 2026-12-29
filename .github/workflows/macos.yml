@@ -1,0 +1,40 @@
+name: macOS
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        decoder: [core-image, libraw]
+    env:
+      ASTROFIELD_DISABLE_LIBRAW: ${{ matrix.decoder == 'core-image' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and check LibRaw
+        if: matrix.decoder == 'libraw'
+        run: |
+          brew install libraw
+          prefix="$(brew --prefix libraw)"
+          test -f "$prefix/include/libraw/libraw.h"
+          echo "LIBRAW_PREFIX=$prefix" >> "$GITHUB_ENV"
+      - run: swift test
+      - run: swift run afspike selftest
+  universal:
+    runs-on: macos-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify universal application
+        run: |
+          ./scripts/build_app.sh release --universal
+          app=dist/AstroField.app
+          for arch in arm64 x86_64; do
+            lipo "$app/Contents/MacOS/AstroField" -verify_arch "$arch"
+          done
+          codesign --verify --strict --deep "$app"
+          plutil -lint "$app/Contents/Info.plist"

@@ -282,7 +282,46 @@ final class SessionExportTests: XCTestCase {
         XCTAssertEqual(String(lines[0]), SessionReport.csvHeader)
         XCTAssertTrue(String(lines[1]).hasPrefix("1,"))
         XCTAssertTrue(String(lines[3]).hasPrefix("3,"))
-        XCTAssertEqual(lines[1].split(separator: ",", omittingEmptySubsequences: false).count, 20)
+        XCTAssertEqual(lines[1].split(separator: ",", omittingEmptySubsequences: false).count, 22)
+    }
+
+    func testLensInformationIsAppendedToCSV() {
+        var frame = makeSidecar(sequence: 1)
+        frame.settings.usesManualLens = true
+        frame.settings.focalLengthMM = 135.5
+        let lines = SessionReport.csv(frames: [frame]).split(separator: "\n")
+        XCTAssertTrue(lines[0].hasSuffix(",manual_lens,focal_length_mm"))
+        XCTAssertTrue(lines[1].hasSuffix(",1,135.50"))
+        let legacy = SessionReport.csv(frames: [makeSidecar(sequence: 2)])
+        XCTAssertTrue(legacy.hasSuffix(",0,\n"))
+    }
+
+    func testPendingJobsKeepTheirOriginalDestination() throws {
+        let store = SessionStore(root: makeTempDir("destinations"))
+        let a = try store.beginSession(name: "A")
+        let frame = makeSidecar(sessionID: a.id, sequence: 4)
+        let b = try store.beginSession(name: "B")
+        let image = gradientImage(width: 32, height: 24)
+
+        XCTAssertThrowsError(try store.writeTIFFFrame(image, sidecar: frame)) { error in
+            XCTAssertEqual(error as? SessionStoreError, .sessionMismatch)
+        }
+        var redirected = a
+        redirected.directory = b.directory
+        XCTAssertThrowsError(try store.exportStack(image, in: redirected))
+        var saved = try store.writeTIFFFrame(image, sidecar: frame, in: a)
+        saved.verdict = VerdictSnapshot(.accepted)
+        store.endSession()
+        try store.writeSidecar(saved, in: a)
+        let report = try store.writeReport(in: a)
+        let stack = try store.exportStack(image, in: a)
+
+        for file in [report.json, report.csv, stack.tiff, stack.png] {
+            XCTAssertEqual(file.deletingLastPathComponent().path, a.directory.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        }
+        XCTAssertEqual(store.frames(in: a.directory), [saved])
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: b.directory.path).isEmpty)
     }
 
     func testCSVEscapesCommasQuotesAndNewlines() {

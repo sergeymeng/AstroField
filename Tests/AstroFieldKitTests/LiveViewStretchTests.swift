@@ -39,6 +39,22 @@ final class LiveViewStretchTests: XCTestCase {
         LumaImage.from(cgImage: image)?.pixels
     }
 
+    func testStretchKeepsOriginalIntegerLumaWeightsAndTruncation() throws {
+        let row: [UInt8] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 50, 87, 215, 255]
+        let data = Data(row + row)
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let input = try XCTUnwrap(CGImage(
+            width: 4, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let settings = LiveViewStretchSettings(gainSigma: 1000, blackSigma: -1000, gamma: 1)
+        let output = try XCTUnwrap(LiveViewStretch.stretch(input, settings: settings))
+        let actual = try XCTUnwrap(output.image.dataProvider?.data) as Data
+        let expected: [UInt8] = [53, 182, 18, 88]
+        XCTAssertEqual(actual, Data(expected + expected))
+    }
+
     func testDarkFrameBackgroundGoesBlackAndStarsStayVisible() throws {
         let starX = 160.0, starY = 120.0
         let frame = try XCTUnwrap(syntheticFrame(stars: [(starX, starY, 90, 1.2)]))

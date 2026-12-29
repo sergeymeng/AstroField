@@ -7,6 +7,7 @@ public struct StackUpdate: Sendable {
     public var shift: (dx: Int, dy: Int)?
     public var acceptedCount: Int
     public var rejectedCount: Int
+    /// Fraction of the reference image covered by every accepted frame.
     public var coverage: Double
     public var mean: LumaImage?
     public var preview: CGImage?
@@ -21,41 +22,64 @@ public final class LiveStacker: @unchecked Sendable {
     public private(set) var width: Int
     public private(set) var height: Int
     private var sum: [Double]
-    private var counts: [UInt16]
-    private var reference: LumaImage
-    private var referenceStars: [DetectedStar]
+    private var counts: [Int] = []
+    private var referenceStars: [DetectedStar] = []
+    private var referenceMaxWidth: Int
+    private var referenceMaxValue: Float = 65535
     private var acceptedCount = 0
     private var rejectedCount = 0
     public var maxShift = 220
     public var minStarsForAlignment = 3
 
+    /// Choose a usable reference without ever publishing a starless stack.
+    public static func validated(reference: LumaImage, maxWidth: Int = 1000) -> LiveStacker? {
+        let stacker = LiveStacker(reference: reference, maxWidth: maxWidth)
+        return stacker.acceptedCount == 1 ? stacker : nil
+    }
+
     public init(reference: LumaImage, maxWidth: Int = 1000) {
-        let ref = reference.downsampled(maxWidth: maxWidth)
-        self.reference = ref
-        self.width = ref.width
-        self.height = ref.height
-        self.sum = ref.pixels.map(Double.init)
-        self.counts = [UInt16](repeating: 1, count: ref.width * ref.height)
-        self.referenceStars = StarDetector.detect(in: ref, maxStars: 40)
-        self.acceptedCount = 1
+        width = 0
+        height = 0
+        sum = []
+        referenceMaxWidth = maxWidth
+        selectReference(reference)
     }
 
     public func reset(with image: LumaImage, maxWidth: Int = 1000) {
-        let ref = image.downsampled(maxWidth: maxWidth)
-        lock.lock()
-        reference = ref
+        lock.lock(); defer { lock.unlock() }
+        referenceMaxWidth = maxWidth
+        rejectedCount = 0
+        selectReference(image)
+    }
+
+    /// Called while initializing or under the stack lock. An invalid reference
+    /// leaves the stack ready to select the next candidate, even at another size.
+    private func selectReference(_ image: LumaImage) {
+        let ref = image.downsampled(maxWidth: referenceMaxWidth)
         width = ref.width
         height = ref.height
-        sum = ref.pixels.map(Double.init)
-        counts = [UInt16](repeating: 1, count: ref.width * ref.height)
         referenceStars = StarDetector.detect(in: ref, maxStars: 40)
+        guard referenceStars.count >= max(3, minStarsForAlignment) else {
+            sum = []
+            counts = []
+            acceptedCount = 0
+            rejectedCount += 1
+            return
+        }
+        referenceMaxValue = ref.maxValue
+        sum = ref.pixels.map(Double.init)
+        counts = [Int](repeating: 1, count: ref.width * ref.height)
         acceptedCount = 1
-        rejectedCount = 0
-        lock.unlock()
     }
 
     public func add(_ image: LumaImage) -> StackUpdate {
         lock.lock(); defer { lock.unlock() }
+        if acceptedCount == 0 {
+            selectReference(image)
+            return snapshot(accepted: acceptedCount == 1,
+                            reason: acceptedCount == 0 ? L10n.text("星点不足，未参与叠加") : nil,
+                            shift: nil)
+        }
         let frame = image.downsampled(maxWidth: width)
         guard frame.width == width, frame.height == height else {
             rejectedCount += 1
@@ -87,7 +111,7 @@ public final class LiveStacker: @unchecked Sendable {
                 if sx < 0 || sx >= width { continue }
                 let di = dstRow + x
                 sum[di] += Double(frame.pixels[srcRow + sx])
-                if counts[di] < UInt16.max { counts[di] += 1 }
+                counts[di] += 1
             }
         }
         acceptedCount += 1
@@ -110,7 +134,7 @@ public final class LiveStacker: @unchecked Sendable {
                           shift: (dx: Int, dy: Int)?) -> StackUpdate {
         let total = width * height
         var covered = 0
-        for count in counts where count > 0 { covered += 1 }
+        for count in counts where count == acceptedCount { covered += 1 }
         let mean = meanLocked()
         return StackUpdate(accepted: accepted,
                            reason: reason,
@@ -123,6 +147,7 @@ public final class LiveStacker: @unchecked Sendable {
     }
 
     private func meanLocked() -> LumaImage? {
+        guard acceptedCount > 0 else { return nil }
         var pixels = [Float](repeating: 0, count: width * height)
         for i in pixels.indices {
             let count = counts[i]
@@ -130,7 +155,7 @@ public final class LiveStacker: @unchecked Sendable {
                 pixels[i] = Float(sum[i] / Double(count))
             }
         }
-        return LumaImage(width: width, height: height, pixels: pixels)
+        return LumaImage(width: width, height: height, pixels: pixels, maxValue: referenceMaxValue)
     }
 
     private func estimateShift(referenceStars: [DetectedStar],
